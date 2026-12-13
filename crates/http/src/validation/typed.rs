@@ -352,6 +352,8 @@ fn read_with(
             settled: &settled,
             unskippable: &unskippable,
             skipped_seqs: RefCell::new(Vec::new()),
+            recorded: Cell::new(0),
+            skipped_failures: Cell::new(0),
             skip_settled,
             record_settled,
         };
@@ -366,11 +368,15 @@ fn read_with(
         record_direct_passwords(state.password_paths.into_inner(), &mut password_paths);
 
         let skipped_seqs = state.skipped_seqs.into_inner();
+        // Failures in skipped elements are recorded only by a full reading.
+        let skipped_failures = state.skipped_failures.get() > 0;
         let failure = match reading {
             Ok(()) => {
                 let errors = state.errors.into_inner();
                 let failed_paths = state.failed_paths.into_inner().into_iter().collect();
-                if !skipped_seqs.is_empty() && (mode == DecodeMode::RecoverValue || errors.is_empty()) {
+                if !skipped_seqs.is_empty()
+                    && (mode == DecodeMode::RecoverValue || errors.is_empty() || skipped_failures)
+                {
                     final_pass = true;
                     continue;
                 }
@@ -448,6 +454,7 @@ fn read_with(
                     entry.skip = true;
                 }
             }
+            _ if skipped_failures => final_pass = true,
             entry => {
                 let (message, kind) = entry.map_or((message, kind), |entry| (entry.message.clone(), entry.kind));
                 let reported = (0..=path.len()).any(|len| error_fields.contains(&key(&path[..len])));
@@ -487,10 +494,12 @@ type SlotKey = usize;
 struct SettledSeq {
     /// Number of leading elements already decoded completely in an earlier reading.
     count: usize,
-    /// Decode errors recorded while decoding those elements, replayed when skipped.
-    errors: Vec<DecodeError>,
-    /// Failed-path entries recorded while decoding those elements, replayed when skipped.
-    failed_paths: Vec<(String, DecodeFailure)>,
+    /// The error bytes recorded while decoding those elements, counted again when skipped. Their
+    /// errors are recorded by the full reading that follows any reading that skips them.
+    error_bytes: usize,
+    /// The failures recorded while decoding those elements, some without an error once the error
+    /// limits are full.
+    failures: usize,
 }
 
 struct State<'f> {
@@ -521,6 +530,10 @@ struct State<'f> {
     unskippable: &'f HashSet<SlotKey>,
     /// Sequences skipped in this reading, with their paths, to detect shortened-sequence rejections.
     skipped_seqs: RefCell<Vec<(SlotKey, Vec<String>)>>,
+    /// The failures recorded in this reading, counting each one even when its path already failed.
+    recorded: Cell<usize>,
+    /// The failures of the skipped elements, which this reading doesn't record.
+    skipped_failures: Cell<usize>,
     skip_settled: bool,
     record_settled: bool,
 }
@@ -574,25 +587,10 @@ impl State<'_> {
         if entry.count == 0 {
             return 0;
         }
-        {
-            let mut failed_paths = self.failed_paths.borrow_mut();
-            for (field, kind) in &entry.failed_paths {
-                failed_paths.entry(field.clone()).or_insert(*kind);
-            }
-        }
-        if !entry.errors.is_empty() {
-            let mut fields = self.error_fields.borrow_mut();
-            let mut errors = self.errors.borrow_mut();
-            for error in &entry.errors {
-                let field = error.key();
-                if self.has_error_room(&fields, &field) {
-                    self.error_bytes
-                        .set(self.error_bytes.get().saturating_add(Self::error_weight(&field)));
-                    fields.insert(field);
-                    errors.push(error.clone());
-                }
-            }
-        }
+        self.error_bytes
+            .set(self.error_bytes.get().saturating_add(entry.error_bytes));
+        self.skipped_failures
+            .set(self.skipped_failures.get().saturating_add(entry.failures));
         self.skipped_seqs.borrow_mut().push((seq, path.to_vec()));
         entry.count
     }
@@ -616,8 +614,7 @@ impl State<'_> {
         seq: SlotKey,
         initial_count: usize,
         count: usize,
-        errors: Vec<DecodeError>,
-        failed_paths: Vec<(String, DecodeFailure)>,
+        (error_bytes, failures): (usize, usize),
     ) {
         if count <= initial_count {
             return;
@@ -626,13 +623,22 @@ impl State<'_> {
         let entry = settled.entry(seq).or_default();
         if entry.count == initial_count {
             entry.count = count;
-            entry.errors.extend(errors);
-            entry.failed_paths.extend(failed_paths);
+            entry.error_bytes = entry.error_bytes.saturating_add(error_bytes);
+            entry.failures = entry.failures.saturating_add(failures);
         }
+    }
+
+    /// The error bytes and failures so far in this reading, including those of skipped elements.
+    fn progress(&self) -> (usize, usize) {
+        (
+            self.error_bytes.get(),
+            self.recorded.get().saturating_add(self.skipped_failures.get()),
+        )
     }
 
     fn record(&self, path: &[String], message: &Message, kind: DecodeFailure) {
         let field = key(path);
+        self.recorded.set(self.recorded.get().saturating_add(1));
         self.failed_paths.borrow_mut().entry(field.clone()).or_insert(kind);
         let mut fields = self.error_fields.borrow_mut();
         if !self.has_error_room(&fields, &field) {
@@ -1307,7 +1313,14 @@ impl<'a> de::Deserializer<'a> for Input<'a, '_> {
         };
         if let Some(map) = map {
             let last_key = Cell::new(None);
-            match visitor.visit_map(Fields::new(&self, map, fields, &last_key)) {
+            let mut entries = Fields::new(&self, map, fields, &last_key);
+            if is_plain_map::<V::Value>()
+                && let Some(key) = slot_key(self.slot)
+            {
+                let start = self.state.skip_settled_seq(key, &self.path);
+                entries.settle(key, start);
+            }
+            match visitor.visit_map(entries) {
                 Ok(value) => Ok(value),
                 Err(failure) if matches!(failure.kind, Kind::Duplicate) => {
                     let path = match last_key.get() {
@@ -1357,22 +1370,24 @@ struct SeqTracker {
     key: SlotKey,
     initial_count: usize,
     count: usize,
-    errors: Vec<DecodeError>,
-    failed_paths: Vec<(String, DecodeFailure)>,
+    error_bytes: usize,
+    failures: usize,
 }
 
 impl SeqTracker {
-    fn record_element(&mut self, state: &State<'_>, err_start: usize, fp_start: usize) {
-        let errors = state.errors.borrow();
-        if err_start < errors.len() {
-            self.errors.extend_from_slice(&errors[err_start..]);
-        }
-        let failed_paths = state.failed_paths.borrow();
-        for index in fp_start..failed_paths.len() {
-            if let Some((field, kind)) = failed_paths.get_index(index) {
-                self.failed_paths.push((field.clone(), *kind));
-            }
-        }
+    fn commit(self, state: &State<'_>) {
+        state.commit_settled(
+            self.key,
+            self.initial_count,
+            self.count,
+            (self.error_bytes, self.failures),
+        );
+    }
+
+    fn record_element(&mut self, state: &State<'_>, (bytes_start, failures_start): (usize, usize)) {
+        let (bytes, failures) = state.progress();
+        self.error_bytes = self.error_bytes.saturating_add(bytes.saturating_sub(bytes_start));
+        self.failures = self.failures.saturating_add(failures.saturating_sub(failures_start));
         self.count += 1;
     }
 }
@@ -1403,8 +1418,8 @@ impl<'p, 'a, 's, I> Items<'p, 'a, 's, I> {
                 key,
                 initial_count: start,
                 count: start,
-                errors: Vec::new(),
-                failed_paths: Vec::new(),
+                error_bytes: 0,
+                failures: 0,
             }),
         }
     }
@@ -1413,13 +1428,7 @@ impl<'p, 'a, 's, I> Items<'p, 'a, 's, I> {
 impl<I> Drop for Items<'_, '_, '_, I> {
     fn drop(&mut self) {
         if let Some(tracker) = self.tracker.take() {
-            self.parent.state.commit_settled(
-                tracker.key,
-                tracker.initial_count,
-                tracker.count,
-                tracker.errors,
-                tracker.failed_paths,
-            );
+            tracker.commit(self.parent.state);
         }
     }
 }
@@ -1432,14 +1441,7 @@ impl<'a, I: Iterator<Item = (SegmentName<'a>, &'a InputValue)>> de::SeqAccess<'a
             let Some((index, item)) = self.items.next() else {
                 return Ok(None);
             };
-            let (err_start, fp_start) = if self.tracker.is_some() {
-                (
-                    self.parent.state.errors.borrow().len(),
-                    self.parent.state.failed_paths.borrow().len(),
-                )
-            } else {
-                (0, 0)
-            };
+            let start = self.parent.state.progress();
 
             let child = self
                 .parent
@@ -1451,7 +1453,7 @@ impl<'a, I: Iterator<Item = (SegmentName<'a>, &'a InputValue)>> de::SeqAccess<'a
                         .record(&child.path.to_vec(), &failed.message, failed.kind);
                     if failed.skip {
                         if let Some(tracker) = self.tracker.as_mut() {
-                            tracker.record_element(self.parent.state, err_start, fp_start);
+                            tracker.record_element(self.parent.state, start);
                         }
                         continue;
                     }
@@ -1466,7 +1468,7 @@ impl<'a, I: Iterator<Item = (SegmentName<'a>, &'a InputValue)>> de::SeqAccess<'a
             check_special_slot::<T>(child.slot).map_err(|failure| failure.at_path(&path))?;
             let value = seed.deserialize(child).map_err(|failure| failure.at_path(&path))?;
             if let Some(tracker) = self.tracker.as_mut() {
-                tracker.record_element(self.parent.state, err_start, fp_start);
+                tracker.record_element(self.parent.state, start);
             }
             return Ok(Some(value));
         }
@@ -1522,6 +1524,8 @@ struct Fields<'p, 'a, 's> {
     source: Source<'a>,
     value: Option<(&'a str, Slot<'a>)>,
     last_key: &'p Cell<Option<&'a str>>,
+    tracker: Option<SeqTracker>,
+    start: (usize, usize),
 }
 
 /// What a [`Fields`] reads: a map, with its entries still to read, or a placeholder, which offers
@@ -1546,6 +1550,33 @@ impl<'p, 'a, 's> Fields<'p, 'a, 's> {
             source: Source::Map(map, map.iter()),
             value: None,
             last_key,
+            tracker: None,
+            start: (0, 0),
+        }
+    }
+
+    /// Leave out the first `start` entries, which an earlier reading settled, and record how many
+    /// this reading settles.
+    fn settle(&mut self, key: SlotKey, start: usize) {
+        if let Source::Map(_, others) = &mut self.source
+            && start > 0
+        {
+            others.nth(start - 1);
+        }
+        if self.parent.state.record_settled {
+            self.tracker = Some(SeqTracker {
+                key,
+                initial_count: start,
+                count: start,
+                error_bytes: 0,
+                failures: 0,
+            });
+        }
+    }
+
+    fn settled_entry(&mut self) {
+        if let Some(tracker) = self.tracker.as_mut() {
+            tracker.record_element(self.parent.state, self.start);
         }
     }
 
@@ -1562,6 +1593,8 @@ impl<'p, 'a, 's> Fields<'p, 'a, 's> {
             source: Source::Placeholder,
             value: None,
             last_key,
+            tracker: None,
+            start: (0, 0),
         }
     }
 
@@ -1600,6 +1633,7 @@ impl<'a> de::MapAccess<'a> for Fields<'_, 'a, '_> {
 
     fn next_key_seed<K: DeserializeSeed<'a>>(&mut self, seed: K) -> Result<Option<K::Value>, Failure> {
         let (key, slot) = loop {
+            self.start = self.parent.state.progress();
             match self.next_entry() {
                 None => return Ok(None),
                 Some((key, Some(slot))) => break (key, slot),
@@ -1610,6 +1644,7 @@ impl<'a> de::MapAccess<'a> for Fields<'_, 'a, '_> {
                     {
                         self.parent.state.record(&path, &failed.message, failed.kind);
                     }
+                    self.settled_entry();
                 }
             }
         };
@@ -1648,8 +1683,32 @@ impl<'a> de::MapAccess<'a> for Fields<'_, 'a, '_> {
         }
         let path = child.path.clone();
         check_special_slot::<V>(child.slot).map_err(|failure| failure.at_path(&path))?;
-        seed.deserialize(child).map_err(|failure| failure.at_path(&path))
+        let value = seed.deserialize(child).map_err(|failure| failure.at_path(&path))?;
+        self.settled_entry();
+        Ok(value)
     }
+}
+
+impl Drop for Fields<'_, '_, '_> {
+    fn drop(&mut self) {
+        if let Some(tracker) = self.tracker.take() {
+            tracker.commit(self.parent.state);
+        }
+    }
+}
+
+/// Whether `T` is a map type, whose visitor reads any entries, so leading entries an earlier
+/// reading settled can be left out. Other visitors that read a map, such as a struct's with a
+/// flattened field, may need every entry.
+fn is_plain_map<T>() -> bool {
+    let name = std::any::type_name::<T>();
+    [
+        std::any::type_name::<HashMap<(), ()>>(),
+        std::any::type_name::<std::collections::BTreeMap<(), ()>>(),
+        std::any::type_name::<IndexMap<(), ()>>(),
+    ]
+    .into_iter()
+    .any(|map| name.starts_with(&map[..=map.find('<').expect("a generic type name")]))
 }
 
 fn is_sometimes<T>() -> bool {
@@ -1997,11 +2056,89 @@ mod tests {
     }
 
     #[test]
+    fn settled_map_entries_are_not_reread_after_later_failures() {
+        #[derive(Debug, Deserialize)]
+        struct Catalog {
+            lines: HashMap<String, OrderLine>,
+        }
+
+        let lines: InputObject = (0..50_000)
+            .map(|index| (format!("a{index}"), InputValue::from(json!({ "name": "A" }))))
+            .chain((0..20).map(|index| (format!("b{index}"), InputValue::from(json!({})))))
+            .collect();
+        let mut input = InputObject::new();
+        input.insert("lines".to_owned(), InputValue::object(lines));
+
+        let invalid = deserialize_input::<Catalog>(&input).unwrap_err();
+        let found = errors(&invalid);
+        assert_eq!(found.len(), 20);
+        assert_eq!(found[0], ("lines.b0.name", "The lines.b0.name field is required."));
+        assert_eq!(found[19], ("lines.b19.name", "The lines.b19.name field is required."));
+
+        let outcome = decode_for_validation::<Catalog>(&input);
+        assert_eq!(outcome.errors.len(), 20);
+        assert_eq!(outcome.value.expect("recovered catalog").lines.len(), 50_020);
+    }
+
+    #[test]
+    fn failures_under_a_long_key_stop_once_their_errors_fill_the_limit() {
+        let lines = InputValue::array(vec![InputValue::from(json!({})); 20]);
+        let mut groups = InputObject::new();
+        groups.insert("k".repeat(20_000), lines);
+        let mut input = InputObject::new();
+        input.insert("groups".to_owned(), InputValue::object(groups));
+
+        let outcome = decode_for_validation::<HashMap<String, HashMap<String, Vec<OrderLine>>>>(&input);
+        assert!(outcome.errors.len() < 20, "{} errors", outcome.errors.len());
+        assert!(outcome.value.is_none(), "reading stops before every line is read");
+    }
+
+    #[test]
+    fn flattened_fields_are_not_reported_missing_after_a_later_failure() {
+        #[derive(Debug, Deserialize)]
+        #[expect(dead_code, reason = "only deserialized")]
+        struct Profile {
+            age: u32,
+            status: Status,
+            #[serde(flatten)]
+            extra: HashMap<String, String>,
+        }
+
+        let input = json!({ "age": 1, "status": "deleted", "nickname": "T" });
+        let invalid = read::<Profile>(&input).unwrap_err();
+
+        assert_eq!(errors(&invalid), [("status", "The selected status is invalid.")]);
+    }
+
+    #[test]
+    fn a_skipped_failure_at_a_path_that_already_failed_is_still_reported() {
+        #[derive(Debug, Deserialize)]
+        #[expect(dead_code, reason = "only deserialized")]
+        struct Clash {
+            #[serde(rename = "a.b")]
+            first: uuid::Uuid,
+            a: HashMap<String, uuid::Uuid>,
+            z: uuid::Uuid,
+        }
+
+        let invalid = read::<Clash>(&json!({ "a.b": "x", "a": { "b": "x" }, "z": "x" })).unwrap_err();
+
+        assert_eq!(
+            errors(&invalid),
+            [
+                ("a.b", "The a.b field is invalid."),
+                ("a.b", "The a.b field is invalid."),
+                ("z", "The z field is invalid."),
+            ]
+        );
+    }
+
+    #[test]
     fn reading_large_input_again_is_bounded() {
         #[derive(Debug, Deserialize)]
         #[expect(dead_code, reason = "only deserialized")]
         struct LargePrefixOrder {
-            metadata: HashMap<String, u32>,
+            metadata: Value,
             items: Vec<OrderLine>,
         }
 
