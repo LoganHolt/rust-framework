@@ -1964,6 +1964,8 @@ mod tests {
     use serde::Deserialize;
     use serde_json::{Value, json};
 
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     fn read<T: DeserializeOwned>(input: &Value) -> Result<T, InvalidInput> {
@@ -2108,6 +2110,60 @@ mod tests {
         let invalid = read::<Profile>(&input).unwrap_err();
 
         assert_eq!(errors(&invalid), [("status", "The selected status is invalid.")]);
+    }
+
+    #[test]
+    fn decoding_scales_linearly_with_values_that_fail_to_decode() {
+        #[derive(Debug, Deserialize)]
+        struct InList {
+            #[expect(dead_code, reason = "only decoding is under test")]
+            ids: Vec<uuid::Uuid>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct InMap {
+            #[expect(dead_code, reason = "only decoding is under test")]
+            ids: HashMap<String, uuid::Uuid>,
+        }
+
+        // Every id fails to decode, so each one costs readings of its own. Decoding stops past
+        // `MAX_READINGS` failures, so the larger input stays within it.
+        fn fastest<T: DeserializeOwned>(ids: fn(usize) -> InputValue) -> (Duration, Duration) {
+            let input = |count: usize| {
+                let mut input = InputObject::new();
+                input.insert("ids".to_owned(), ids(count));
+                (input, count)
+            };
+            let time = |(input, count): &(InputObject, usize)| {
+                let start = Instant::now();
+                assert_eq!(decode_for_validation::<T>(input).errors.len(), *count);
+                start.elapsed()
+            };
+            let (small, large) = (input(MAX_READINGS / 16), input(MAX_READINGS));
+            // Alternate the sizes, so a burst of load on the machine slows both alike, and take the
+            // fastest of many runs, so it rarely slows them all.
+            let (mut fastest_small, mut fastest_large) = (Duration::MAX, Duration::MAX);
+            for _ in 0..15 {
+                fastest_small = fastest_small.min(time(&small));
+                fastest_large = fastest_large.min(time(&large));
+            }
+
+            (fastest_small, fastest_large)
+        }
+
+        // Sixteen times the invalid values costs about 16x when decoding is linear and 256x when
+        // each reading goes over the values before it again.
+        let list = fastest::<InList>(|count| InputValue::array(vec![InputValue::from("x"); count]));
+        let map = fastest::<InMap>(|count| {
+            InputValue::object((0..count).map(|key| (key.to_string(), InputValue::from("x"))).collect())
+        });
+        for (shape, (small, large)) in [("list items", list), ("map values", map)] {
+            let ratio = large.as_secs_f64() / small.as_secs_f64();
+            assert!(
+                ratio <= 48.0,
+                "16x the invalid {shape} took {ratio:.0}x as long ({small:?} for 16, {large:?} for 256)"
+            );
+        }
     }
 
     #[test]
