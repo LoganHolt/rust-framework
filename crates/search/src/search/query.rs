@@ -705,7 +705,6 @@ async fn load<M: Searchable>(search: &Query<M>, keys: Vec<Json>) -> Result<Vec<M
         .iter()
         .map(|key| Ok(key_json::<M>(key)?.to_string()))
         .collect::<Result<Vec<_>>>()?;
-    // A native filter in `options` replaces the search's filters...
     let filters: &[Condition] = if ["filter", "filter_by", "filters"]
         .iter()
         .any(|option| search.options.contains_key(*option))
@@ -721,8 +720,6 @@ async fn load<M: Searchable>(search: &Query<M>, keys: Vec<Json>) -> Result<Vec<M
             if !M::META.columns.iter().any(|column| column.name == test.column) {
                 return None;
             }
-            // An index matches a document without the value on `ne` and `is_not_in`, so a null...
-            // column passes them here too...
             Some(match test.test {
                 Test::Compare(DbOperator::Ne, _) | Test::In { negated: true, .. } => db::any([
                     col(format!("{}.{}", M::META.table, test.column)).is_null(),

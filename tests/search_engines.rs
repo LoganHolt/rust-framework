@@ -469,14 +469,11 @@ async fn meilisearch_writes_searches_and_derives_settings_from_the_marks() {
     .unwrap();
 }
 
-/// An index that's behind the database may still match a row on a filter that the row no longer
-/// passes, so the results keep only the rows that pass the filters on the table's columns.
 #[tokio::test]
 async fn results_pass_the_filters_on_the_current_rows() {
     let directory = crate::support::TempDir::new("search-current-filters");
     let app = app(&directory, meilisearch()).await;
     app.scope(async || {
-        // The index still holds "Rust drafts", 3, as published...
         let _http = client::fake()
             .with(
                 "meili.test/indexes/articles/search",
@@ -504,7 +501,6 @@ async fn results_pass_the_filters_on_the_current_rows() {
     .unwrap();
 }
 
-/// A task that a search filters by its rating, which may be missing.
 #[model(searchable)]
 pub struct Task {
     pub id: i64,
@@ -516,8 +512,6 @@ pub struct Task {
 
 impl Searchable for Task {}
 
-/// An index matches a document without the value on `ne` and `is_not_in`, so the results keep a
-/// row whose column is null.
 #[tokio::test]
 async fn a_null_column_passes_ne_and_is_not_in() {
     let directory = crate::support::TempDir::new("search-null-filters");
