@@ -537,13 +537,13 @@ async fn a_null_column_passes_ne_and_is_not_in() {
                 table.big_integer("rating").nullable();
             })
             .await?;
-        search::without_syncing(async || {
-            for (title, rating) in [("Rated 5", Some(5)), ("Unrated", None), ("Rated 3", Some(3))] {
-                create!(Task { title, rating }).await?;
-            }
-            Ok(())
-        })
-        .await?;
+        db::table("tasks")
+            .insert(vec![
+                db::values! { title: "Rated 5", rating: Some(5) },
+                db::values! { title: "Unrated", rating: None::<i64> },
+                db::values! { title: "Rated 3", rating: Some(3) },
+            ])
+            .await?;
 
         let titles = |tasks: Vec<Task>| tasks.into_iter().map(|task| task.title).collect::<Vec<_>>();
         let not_five = Task::search("rated").filter(Task::rating.ne(Some(5))).get().await?;
