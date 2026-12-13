@@ -162,6 +162,26 @@ impl Loaded {
     }
 }
 
+/// A request with `parts` whose body input is `input`, as if it had been read, and whose
+/// middleware's transforms apply to it. The MCP server validates a tool's arguments with it.
+#[doc(hidden)]
+pub fn __with_input(mut parts: Parts, input: Map<String, Value>) -> Request {
+    parts.extensions.remove::<LoadedInput>();
+    let mut request = Request::from_http(http::Request::from_parts(parts, Body::empty()));
+    let mut input = input::from_json_map(input);
+    if let Some(transforms) = Transforms::of(&request.parts.extensions) {
+        transforms.apply_input(&mut input);
+    }
+    request.set_input(input);
+    request.loaded = Some(Loaded::Bytes {
+        bytes: Bytes::new(),
+        kind: BodyKind::Json,
+        json_key_bytes: 0,
+    });
+
+    request
+}
+
 #[derive(Clone)]
 struct LoadedInput {
     body: Loaded,
