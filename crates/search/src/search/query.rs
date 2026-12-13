@@ -16,7 +16,10 @@ use super::filter::{Filter, Rules, Sort};
 use super::index::{Index, key_json};
 use super::semantic;
 use crate::Result;
-use crate::db::{Builder, Condition, Direction, IntoCondition, Order, OrderColumn};
+use crate::db::{
+    self, Builder, Condition, ConditionInternals as _, Direction, IntoCondition, Operator as DbOperator, Order,
+    OrderColumn, Test, col,
+};
 use crate::error::{ErrorInternals as _, returned_here};
 use crate::model::{IntoEager, Model};
 use crate::pagination::{Paginate, Paginator, SimplePaginator, paginate_with, simple_paginate_with};
@@ -365,10 +368,10 @@ impl<M: Searchable> Query<M> {
         Box::pin(returned_here(async move {
             match search.prepare().await? {
                 Prepared::Database(query) => query.get().await,
-                Prepared::Fused(rankings) => load(&search.base, rankings.window(0, search.limit).keys).await,
+                Prepared::Fused(rankings) => load(&search, rankings.window(0, search.limit).keys).await,
                 Prepared::Engine(engine, request) => {
                     let hits = engine.search(&Index::of::<M>(), &request).await?;
-                    load(&search.base, hits.keys).await
+                    load(&search, hits.keys).await
                 }
             }
         }))
@@ -433,13 +436,13 @@ impl<M: Searchable> Query<M> {
                         }
                         Prepared::Fused(rankings) => {
                             let hits = rankings.window(offset, Some(limit));
-                            Ok((load(&search.base, hits.keys).await?, hits.total))
+                            Ok((load(&search, hits.keys).await?, hits.total))
                         }
                         Prepared::Engine(engine, request) => {
                             let hits = engine
                                 .search(&Index::of::<M>(), &request.window(offset, limit, true))
                                 .await?;
-                            Ok((load(&search.base, hits.keys).await?, hits.total))
+                            Ok((load(&search, hits.keys).await?, hits.total))
                         }
                     }
                 }
@@ -463,14 +466,12 @@ impl<M: Searchable> Query<M> {
                 async move {
                     match search.prepare().await? {
                         Prepared::Database(query) => query.offset(offset).limit(limit).get().await,
-                        Prepared::Fused(rankings) => {
-                            load(&search.base, rankings.window(offset, Some(limit)).keys).await
-                        }
+                        Prepared::Fused(rankings) => load(&search, rankings.window(offset, Some(limit)).keys).await,
                         Prepared::Engine(engine, request) => {
                             let Hits { keys, .. } = engine
                                 .search(&Index::of::<M>(), &request.window(offset, limit, false))
                                 .await?;
-                            load(&search.base, keys).await
+                            load(&search, keys).await
                         }
                     }
                 }
@@ -691,9 +692,11 @@ fn keys_of<M: Model>(keys: &[M::Key]) -> Result<Vec<Json>> {
     keys.iter().map(key_json::<M>).collect()
 }
 
-/// Load the models that `keys` name through `base`, in the order of `keys`. A key whose row is
-/// gone, or that `indexed` no longer returns, has no model.
-async fn load<M: Searchable>(base: &Builder<M>, keys: Vec<Json>) -> Result<Vec<M>> {
+/// Load the models that `keys` name through `search`'s base query and its filters on the table's
+/// columns, unless a native filter in `options` replaces them, in the order of `keys`. A key whose
+/// row is gone, that `indexed` no longer returns, or whose row no longer passes those filters, has
+/// no model.
+async fn load<M: Searchable>(search: &Query<M>, keys: Vec<Json>) -> Result<Vec<M>> {
     if keys.is_empty() {
         return Ok(Vec::new());
     }
@@ -702,6 +705,33 @@ async fn load<M: Searchable>(base: &Builder<M>, keys: Vec<Json>) -> Result<Vec<M
         .iter()
         .map(|key| Ok(key_json::<M>(key)?.to_string()))
         .collect::<Result<Vec<_>>>()?;
+    // A native filter in `options` replaces the search's filters...
+    let filters: &[Condition] = if ["filter", "filter_by", "filters"]
+        .iter()
+        .any(|option| search.options.contains_key(*option))
+    {
+        &[]
+    } else {
+        &search.filters
+    };
+    let base = filters
+        .iter()
+        .filter_map(|filter| {
+            let test = filter.column_test()?;
+            if !M::META.columns.iter().any(|column| column.name == test.column) {
+                return None;
+            }
+            // An index matches a document without the value on `ne` and `is_not_in`, so a null...
+            // column passes them here too...
+            Some(match test.test {
+                Test::Compare(DbOperator::Ne, _) | Test::In { negated: true, .. } => db::any([
+                    col(format!("{}.{}", M::META.table, test.column)).is_null(),
+                    filter.clone(),
+                ]),
+                _ => filter.clone(),
+            })
+        })
+        .fold(search.base.clone(), |query, filter| query.filter(filter));
     let models = base.find_many(keys).await?;
     let mut by_key = HashMap::with_capacity(models.len());
     for model in models {

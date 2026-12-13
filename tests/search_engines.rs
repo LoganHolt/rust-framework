@@ -469,6 +469,96 @@ async fn meilisearch_writes_searches_and_derives_settings_from_the_marks() {
     .unwrap();
 }
 
+/// An index that's behind the database may still match a row on a filter that the row no longer
+/// passes, so the results keep only the rows that pass the filters on the table's columns.
+#[tokio::test]
+async fn results_pass_the_filters_on_the_current_rows() {
+    let directory = crate::support::TempDir::new("search-current-filters");
+    let app = app(&directory, meilisearch()).await;
+    app.scope(async || {
+        // The index still holds "Rust drafts", 3, as published...
+        let _http = client::fake()
+            .with(
+                "meili.test/indexes/articles/search",
+                json!({ "hits": [{ "id": 3 }, { "id": 1 }], "totalHits": 2 }),
+            )
+            .prevent_stray_requests();
+
+        let search = Article::search("rust").filter(Article::published.eq(true));
+        assert_eq!(titles(&search.get().await?), ["Rust for web developers"]);
+        assert_eq!(titles(search.paginate(2).await?.items()), ["Rust for web developers"]);
+        assert_eq!(
+            titles(search.simple_paginate(2).await?.items()),
+            ["Rust for web developers"]
+        );
+        let unfiltered = Article::search("rust").get().await?;
+        assert_eq!(titles(&unfiltered), ["Rust drafts", "Rust for web developers"]);
+        let native = search
+            .options(json!({ "filter": "published = false OR rank > 0" }))
+            .get()
+            .await?;
+        assert_eq!(titles(&native), ["Rust drafts", "Rust for web developers"]);
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+}
+
+/// A task that a search filters by its rating, which may be missing.
+#[model(searchable)]
+pub struct Task {
+    pub id: i64,
+    #[search]
+    pub title: String,
+    #[search(filterable)]
+    pub rating: Option<i64>,
+}
+
+impl Searchable for Task {}
+
+/// An index matches a document without the value on `ne` and `is_not_in`, so the results keep a
+/// row whose column is null.
+#[tokio::test]
+async fn a_null_column_passes_ne_and_is_not_in() {
+    let directory = crate::support::TempDir::new("search-null-filters");
+    let app = app(&directory, meilisearch()).await;
+    app.scope(async || {
+        let _http = client::fake()
+            .with(
+                "meili.test/indexes/tasks/search",
+                json!({ "hits": [{ "id": 1 }, { "id": 2 }, { "id": 3 }], "totalHits": 3 }),
+            )
+            .prevent_stray_requests();
+        db::default_connection()?
+            .schema()
+            .create("tasks", |table| {
+                table.id();
+                table.string("title");
+                table.big_integer("rating").nullable();
+            })
+            .await?;
+        search::without_syncing(async || {
+            for (title, rating) in [("Rated 5", Some(5)), ("Unrated", None), ("Rated 3", Some(3))] {
+                create!(Task { title, rating }).await?;
+            }
+            Ok(())
+        })
+        .await?;
+
+        let titles = |tasks: Vec<Task>| tasks.into_iter().map(|task| task.title).collect::<Vec<_>>();
+        let not_five = Task::search("rated").filter(Task::rating.ne(Some(5))).get().await?;
+        assert_eq!(titles(not_five), ["Unrated", "Rated 3"]);
+        let not_three = Task::search("rated")
+            .filter(Task::rating.is_not_in([Some(3)]))
+            .get()
+            .await?;
+        assert_eq!(titles(not_three), ["Rated 5", "Unrated"]);
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+}
+
 /// `search:index` sets up the configured OpenAI embedder as `laravel`, with the text fields in
 /// field order as its template. Meilisearch masks the API key in its settings, so the key isn't
 /// compared, and a second run with the same source, model, and template sends no embedder,

@@ -442,6 +442,8 @@ let posts = Post::search(terms)
 
 Filters must target a field marked `filterable` or the model's primary key, and ordering must target a field marked `sortable` or the primary key.
 
+When Laravel loads the matches from your table, it checks each filter on a column again, so a row that no longer passes a filter is left out even before its index catches up. A null column passes `ne` and `is_not_in`, as it does in an index. A search document's field with the same name as a column is checked against that column, so it should hold the column's value.
+
 Compound conditions (`&`, `|`, `!`) and SQL-only conditions (`like`, relationship `has`, `db::raw!`) aren't supported on search queries. Put SQL-only constraints in [`indexed`](#choosing-which-rows-are-searchable) instead.
 
 <a name="loading-relationships"></a>
