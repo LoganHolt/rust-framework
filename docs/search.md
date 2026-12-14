@@ -776,8 +776,6 @@ If the search engine fails during a sync (for example, when the search service i
 
 The `database` engine queries the table directly and has no separate index to sync, except for the embeddings of a model that [declares them](#embedding-your-models).
 
-Laravel syncs only rows from the model's default connection, because each sync re-reads the row from that connection and the index holds one document per primary key. A write on another connection, such as inside [`db::using_connection`](database.md#scoped-default-connections) or on a model read with `.connection(..)`, doesn't sync. Laravel reports the error instead, and `search::sync` returns it. A search on another connection returns the same error, except on the `database` engine, which searches that connection's table.
-
 <a name="queueing-syncs"></a>
 ### Queueing syncs
 
