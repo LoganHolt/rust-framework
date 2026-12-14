@@ -817,7 +817,6 @@ mod synced {
                 // A row of the default connection still syncs from it.
                 update!(first { title: "First, edited" }).await?;
                 search::sync(&first).await?;
-                search::sync(Post::query().connection("app")).await?;
                 Ok::<_, laravel::Error>(second)
             })
             .await?;
@@ -829,7 +828,8 @@ mod synced {
             })
             .await?;
             refused(search::sync(&second).await);
-            refused(search::sync(Post::query().connection("other")).await);
+            // A query only gives the keys, whose rows the sync reads from the default connection.
+            search::sync(Post::query().connection("other")).await?;
             second.delete().await?;
             assert_eq!(titles(), ["First, edited"]);
 

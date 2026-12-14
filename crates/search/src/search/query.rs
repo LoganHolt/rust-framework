@@ -519,7 +519,7 @@ impl<M: Searchable> Query<M> {
         self.check_mode(&sort)?;
         let engine = engine::current().await?;
         if engine.is_some() {
-            super::sync::on_default_connection::<M>(self.base.__connection_name().as_deref())?;
+            super::sync::on_default_connection::<M>(None)?;
         }
         if engine.is_none() && self.mode != Mode::Text {
             // The database compares the model's own embeddings. A remote engine may embed the...

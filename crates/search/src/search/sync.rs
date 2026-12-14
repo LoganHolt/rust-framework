@@ -142,7 +142,7 @@ pub async fn sync<M: Searchable>(rows: impl IntoSync<M>) -> Result<()> {
     note = "pass a searchable model, such as `&post`, a `Vec` or slice of them, or a query such as `Post::query()`"
 )]
 pub trait IntoSync<M: Searchable> {
-    /// The rows' keys, and the connections they were read from, `None` for the default one.
+    /// The rows' keys, and the connections they were read from, `None` for the current default.
     #[doc(hidden)]
     fn __keys(self) -> Keys;
 }
@@ -194,11 +194,10 @@ impl<M: Searchable> IntoSync<M> for &Vec<M> {
 
 impl<M: Searchable> IntoSync<M> for Builder<M> {
     fn __keys(self) -> Keys {
-        let connection = self.__connection_name().map(|name| name.to_string());
         let keys = self.pluck(M::META.key);
         Box::pin(async move {
             let keys = keys.await?.iter().map(key_json::<M>).collect::<Result<Vec<_>>>()?;
-            Ok((keys, vec![connection]))
+            Ok((keys, vec![None]))
         })
     }
 }
