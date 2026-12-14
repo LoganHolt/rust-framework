@@ -142,7 +142,6 @@ pub async fn sync<M: Searchable>(rows: impl IntoSync<M>) -> Result<()> {
     note = "pass a searchable model, such as `&post`, a `Vec` or slice of them, or a query such as `Post::query()`"
 )]
 pub trait IntoSync<M: Searchable> {
-    /// The rows' keys, and the connections they were read from, `None` for the current default.
     #[doc(hidden)]
     fn __keys(self) -> Keys;
 }
@@ -403,10 +402,6 @@ const fn embeds<M: Searchable>() -> bool {
     M::__DIMENSIONS.is_some()
 }
 
-/// Fail unless `connection`, the connection rows of `M` were read from or a search reads them from
-/// (`None` for the current default), is the one `M`'s queries use outside `db::using_connection`.
-/// The index holds that connection's rows, one document per key, so rows from another connection
-/// would replace or remove the documents of other rows, or match them in a search.
 pub(super) fn on_default_connection<M: Searchable>(connection: Option<&str>) -> Result<()> {
     let default = default_connection::<M>();
     let connection = connection
@@ -423,8 +418,6 @@ pub(super) fn on_default_connection<M: Searchable>(connection: Option<&str>) -> 
     )))
 }
 
-/// The connection `M`'s queries use outside `db::using_connection`, which a sync reads from and
-/// writes embeddings to.
 fn default_connection<M: Searchable>() -> String {
     M::META.connection.map_or_else(
         || crate::db::manager().configured_default_connection_name(),

@@ -766,8 +766,6 @@ mod synced {
         Ok(())
     }
 
-    /// The index holds one document per key, and a sync reads its rows again from the model's
-    /// default connection, so rows from another connection aren't synced or searched.
     #[tokio::test]
     async fn rows_from_another_connection_are_not_synced_or_searched() {
         let in_memory = || {
@@ -814,7 +812,6 @@ mod synced {
                 refused(search::sync(&second).await);
                 refused(search::sync(Post::query()).await);
                 refused(Post::search("First").get().await.map(drop));
-                // A row of the default connection still syncs from it.
                 update!(first { title: "First, edited" }).await?;
                 search::sync(&first).await?;
                 Ok::<_, laravel::Error>(second)
@@ -828,7 +825,6 @@ mod synced {
             })
             .await?;
             refused(search::sync(&second).await);
-            // A query only gives the keys, whose rows the sync reads from the default connection.
             search::sync(Post::query().connection("other")).await?;
             second.delete().await?;
             assert_eq!(titles(), ["First, edited"]);
