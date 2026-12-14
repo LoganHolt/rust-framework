@@ -504,8 +504,8 @@ pub(super) fn mounted_disk<'a>(config: &'a Filesystems, path: &str) -> Option<(&
         .filter_map(|(name, disk)| {
             let DiskConfig::Local(local) = disk else { return None };
             let mount = local.mount.as_deref()?;
-            path.strip_prefix(mount)?.strip_prefix('/')?;
-            Some((name.as_str(), local, mount.len()))
+            let rest = path.strip_prefix(mount)?;
+            (rest.is_empty() || rest.starts_with('/')).then_some((name.as_str(), local, mount.len()))
         })
         .max_by_key(|(_, _, length)| *length)
         .map(|(name, local, _)| (name, local))
@@ -517,8 +517,6 @@ pub(super) fn mounted_disk<'a>(config: &'a Filesystems, path: &str) -> Option<(&
 )]
 pub async fn serve(request: axum::extract::Request) -> Result<Response, axum::extract::Request> {
     let config = crate::config();
-    // The mount is chosen by the decoded path without empty or `.` segments, so each disk serves
-    // every spelling of the paths beneath its mount.
     let decoded = percent_encoding::percent_decode_str(request.uri().path());
     let path: String = decoded
         .clone()
@@ -530,12 +528,14 @@ pub async fn serve(request: axum::extract::Request) -> Result<Response, axum::ex
     let Some((name, local)) = mounted_disk(&config.filesystems, &path) else {
         return Err(request);
     };
-    if decoded.decode_utf8().is_err() {
-        return Ok(crate::abort(404).into_response());
-    }
     let mount = local.mount.as_deref().expect("matched local mount");
-    let tail = path[mount.len() + 1..].to_owned();
-    let response = serve_file(request, name, local.public, &tail).await;
+    let Some(tail) = path[mount.len()..]
+        .strip_prefix('/')
+        .filter(|_| decoded.decode_utf8().is_ok())
+    else {
+        return Ok(crate::abort(404).into_response());
+    };
+    let response = serve_file(request, name, local.public, tail).await;
     Ok(response.unwrap_or_else(IntoResponse::into_response))
 }
 

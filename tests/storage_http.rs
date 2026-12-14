@@ -246,6 +246,7 @@ async fn parent_mount_cannot_issue_urls_for_a_nested_disk() {
             "a public disk must not issue an upload capability for the private disk"
         );
         assert!(public.url("private/invoice.txt").await.is_err());
+        assert!(public.url("private").await.is_err());
         assert!(
             public
                 .temporary_url("a b/invoice.txt", Duration::from_secs(60))
