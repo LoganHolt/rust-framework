@@ -227,7 +227,7 @@ impl Disk {
             let base = base.trim_end_matches('/');
             let url = format!("{base}/{}", encode(&path));
             if base.starts_with('/') {
-                require_registered_mount(store, &url)?;
+                require_registered_mount(store, &format!("{base}/{path}"))?;
                 return Ok(format!("{}{url}", Context::expect("storage::Disk::url()").origin()));
             }
             Ok(url)
@@ -444,8 +444,9 @@ async fn signed_request(
     }
     let query = serde_urlencoded::to_string(query)?;
     let url = if let Some(mount) = store.local_mount() {
-        let path = format!("{}/{}", mount.trim_end_matches('/'), encode(path));
-        require_registered_mount(store, &path)?;
+        let mount = mount.trim_end_matches('/');
+        require_registered_mount(store, &format!("{mount}/{path}"))?;
+        let path = format!("{mount}/{}", encode(path));
         let context = Context::expect("storage temporary URLs");
         signed::sign_path(&context.config().app, context.origin(), &format!("{path}?{query}"))?
     } else if let Some(name) = store.fake_without_mount() {
@@ -516,11 +517,24 @@ pub(super) fn mounted_disk<'a>(config: &'a Filesystems, path: &str) -> Option<(&
 )]
 pub async fn serve(request: axum::extract::Request) -> Result<Response, axum::extract::Request> {
     let config = crate::config();
-    let Some((name, local)) = mounted_disk(&config.filesystems, request.uri().path()) else {
+    // The mount is chosen by the decoded path without empty or `.` segments, so each disk serves
+    // every spelling of the paths beneath its mount.
+    let decoded = percent_encoding::percent_decode_str(request.uri().path());
+    let path: String = decoded
+        .clone()
+        .decode_utf8_lossy()
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .flat_map(|segment| ["/", segment])
+        .collect();
+    let Some((name, local)) = mounted_disk(&config.filesystems, &path) else {
         return Err(request);
     };
+    if decoded.decode_utf8().is_err() {
+        return Ok(crate::abort(404).into_response());
+    }
     let mount = local.mount.as_deref().expect("matched local mount");
-    let tail = request.uri().path()[mount.len() + 1..].to_owned();
+    let tail = path[mount.len() + 1..].to_owned();
     let response = serve_file(request, name, local.public, &tail).await;
     Ok(response.unwrap_or_else(IntoResponse::into_response))
 }
@@ -557,10 +571,7 @@ async fn serve_file(request: axum::extract::Request, disk: &str, public: bool, t
         )
         .map_err(|_| crate::abort(404))?;
     }
-    let key = percent_encoding::percent_decode_str(tail)
-        .decode_utf8()
-        .map_err(|_| crate::abort(404))?;
-    let key = normalize(&key, false).map_err(|_| crate::abort(404))?;
+    let key = normalize(tail, false).map_err(|_| crate::abort(404))?;
     let disk = super::disk(disk)?;
     if upload {
         if let Some((_, expected)) = query.iter().find(|(name, _)| name == "upload-content-type")
