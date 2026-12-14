@@ -287,7 +287,7 @@ impl<M: Model> Builder<M> {
             query.select.order_by.push(M::META.key.asc());
         }
         select_joined_orders::<M>(&mut query);
-        let connection = query.connection_name();
+        let connection = query.__connection_name();
         let use_write_connection = query.uses_write_connection();
         let plan: Arc<Mutex<Option<HydratePlan<M>>>> = Arc::new(Mutex::new(None));
         let store = Arc::clone(&plan);

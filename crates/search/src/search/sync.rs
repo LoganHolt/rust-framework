@@ -111,12 +111,17 @@ fn muted() -> bool {
 ///
 /// # Errors
 ///
-/// Fails when the query fails, when the engine fails, or when a job can't be dispatched.
+/// Fails when the query fails, when the engine fails, or when a job can't be dispatched. Fails as
+/// well when the rows come from another connection than the model's default one, such as inside
+/// `db::using_connection`, because the index holds one document per key.
 pub async fn sync<M: Searchable>(rows: impl IntoSync<M>) -> Result<()> {
-    let keys = rows.__keys().await?;
+    let (keys, connections) = rows.__keys().await?;
     let target = engine::current().await?;
     if target.is_none() && !embeds::<M>() {
         return Ok(());
+    }
+    for connection in connections {
+        on_default_connection::<M>(connection.as_deref())?;
     }
     let queued = Settings::current().queue;
     for chunk in keys.chunks(CHUNK) {
@@ -137,52 +142,64 @@ pub async fn sync<M: Searchable>(rows: impl IntoSync<M>) -> Result<()> {
     note = "pass a searchable model, such as `&post`, a `Vec` or slice of them, or a query such as `Post::query()`"
 )]
 pub trait IntoSync<M: Searchable> {
+    /// The rows' keys, and the connections they were read from, `None` for the default one.
     #[doc(hidden)]
-    fn __keys(self) -> BoxFuture<'static, Result<Vec<Json>>>;
+    fn __keys(self) -> Keys;
 }
 
-fn keys_of<'a, M: Searchable>(models: impl IntoIterator<Item = &'a M>) -> BoxFuture<'static, Result<Vec<Json>>> {
-    let keys = models
+type Keys = BoxFuture<'static, Result<(Vec<Json>, Vec<Option<String>>)>>;
+
+fn keys_of<'a, M: Searchable>(models: impl IntoIterator<Item = &'a M>) -> Keys {
+    let (keys, connections): (Vec<_>, Vec<_>) = models
         .into_iter()
-        .map(|model| key_json::<M>(M::META.key.get(model)))
-        .collect::<Result<Vec<_>>>();
-    Box::pin(async move { keys })
+        .map(|model| (key_json::<M>(M::META.key.get(model)), connection_of(model)))
+        .unzip();
+    let keys = keys.into_iter().collect::<Result<Vec<_>>>();
+    Box::pin(async move { Ok((keys?, connections)) })
+}
+
+fn connection_of<M: Searchable>(model: &M) -> Option<String> {
+    model.__connection().name().map(str::to_owned)
 }
 
 impl<M: Searchable> IntoSync<M> for M {
-    fn __keys(self) -> BoxFuture<'static, Result<Vec<Json>>> {
+    fn __keys(self) -> Keys {
         keys_of([&self])
     }
 }
 
 impl<M: Searchable> IntoSync<M> for &M {
-    fn __keys(self) -> BoxFuture<'static, Result<Vec<Json>>> {
+    fn __keys(self) -> Keys {
         keys_of([self])
     }
 }
 
 impl<M: Searchable> IntoSync<M> for Vec<M> {
-    fn __keys(self) -> BoxFuture<'static, Result<Vec<Json>>> {
+    fn __keys(self) -> Keys {
         keys_of(&self)
     }
 }
 
 impl<M: Searchable> IntoSync<M> for &[M] {
-    fn __keys(self) -> BoxFuture<'static, Result<Vec<Json>>> {
+    fn __keys(self) -> Keys {
         keys_of(self)
     }
 }
 
 impl<M: Searchable> IntoSync<M> for &Vec<M> {
-    fn __keys(self) -> BoxFuture<'static, Result<Vec<Json>>> {
+    fn __keys(self) -> Keys {
         keys_of(self)
     }
 }
 
 impl<M: Searchable> IntoSync<M> for Builder<M> {
-    fn __keys(self) -> BoxFuture<'static, Result<Vec<Json>>> {
+    fn __keys(self) -> Keys {
+        let connection = self.__connection_name().map(|name| name.to_string());
         let keys = self.pluck(M::META.key);
-        Box::pin(async move { keys.await?.iter().map(key_json::<M>).collect::<Result<Vec<_>>>() })
+        Box::pin(async move {
+            let keys = keys.await?.iter().map(key_json::<M>).collect::<Result<Vec<_>>>()?;
+            Ok((keys, vec![connection]))
+        })
     }
 }
 
@@ -313,8 +330,9 @@ async fn changed<M: Searchable>(model: &M) -> Result<()> {
         return Ok(());
     }
     let key = key_json::<M>(M::META.key.get(model))?;
+    let connection = connection_of(model);
     crate::db::after_commit(move || async move {
-        if let Err(error) = sync_written::<M>(key.clone()).await {
+        if let Err(error) = sync_written::<M>(key.clone(), connection.as_deref()).await {
             let model = M::META.name;
             let error = error.context(format!(
                 "the write of `{model}` {key} is saved, but syncing it failed, so the index may be stale; sync the \
@@ -327,10 +345,11 @@ async fn changed<M: Searchable>(model: &M) -> Result<()> {
     .await
 }
 
-async fn sync_written<M: Searchable>(key: Json) -> Result<()> {
+async fn sync_written<M: Searchable>(key: Json, connection: Option<&str>) -> Result<()> {
     if engine::current().await?.is_none() && !embeds::<M>() {
         return Ok(());
     }
+    on_default_connection::<M>(connection)?;
     if Settings::current().queue {
         crate::queue::dispatch(SyncRows {
             index: M::__INDEX.to_owned(),
@@ -385,6 +404,35 @@ const fn embeds<M: Searchable>() -> bool {
     M::__DIMENSIONS.is_some()
 }
 
+/// Fail unless `connection`, the connection rows of `M` were read from or a search reads them from
+/// (`None` for the current default), is the one `M`'s queries use outside `db::using_connection`.
+/// The index holds that connection's rows, one document per key, so rows from another connection
+/// would replace or remove the documents of other rows, or match them in a search.
+pub(super) fn on_default_connection<M: Searchable>(connection: Option<&str>) -> Result<()> {
+    let default = default_connection::<M>();
+    let connection = connection
+        .or(M::META.connection)
+        .map_or_else(|| crate::db::manager().default_connection_name(), str::to_owned);
+    if connection == default {
+        return Ok(());
+    }
+
+    Err(crate::error::fail(format!(
+        "the index of `{}` holds the rows of `{default}`, the model's default connection, one document per key, \
+         so rows from the `{connection}` connection can't be synced to it or searched in it",
+        M::META.name
+    )))
+}
+
+/// The connection `M`'s queries use outside `db::using_connection`, which a sync reads from and
+/// writes embeddings to.
+fn default_connection<M: Searchable>() -> String {
+    M::META.connection.map_or_else(
+        || crate::db::manager().__configured_default_connection_name(),
+        str::to_owned,
+    )
+}
+
 /// Read `keys` through `indexed`, embed and upsert the rows it returns, and delete the keys it
 /// doesn't. `target` is `None` on the `database` engine, which only embeds.
 async fn write<M: Searchable>(target: Option<&Arc<dyn ErasedEngine>>, keys: Vec<Json>) -> Result<()> {
@@ -392,7 +440,7 @@ async fn write<M: Searchable>(target: Option<&Arc<dyn ErasedEngine>>, keys: Vec<
         .iter()
         .map(|key| Ok(serde_json::from_value::<M::Key>(key.clone())?))
         .collect::<Result<Vec<_>>>()?;
-    let models = M::indexed(crate::model::__query::<M>())
+    let models = M::indexed(crate::model::__query::<M>().connection(default_connection::<M>()))
         .use_write_connection()
         .find_many(typed)
         .await?;
@@ -475,15 +523,12 @@ async fn embed_rows<M: Searchable>(
     Ok(())
 }
 
-/// Write `vector`, or NULL, to `model`'s embedding column with a query on the model's connection,
-/// which dispatches no model events and leaves `updated_at` alone.
+/// Write `vector`, or NULL, to `model`'s embedding column with a query on the model's default
+/// connection, which dispatches no model events and leaves `updated_at` alone.
 async fn store<M: Searchable>(model: &M, vector: Option<Vector>) -> Result<()> {
     let key = M::META.key.get(model);
-    let mut table = crate::db::table(M::META.table);
-    if let Some(connection) = M::META.connection {
-        table = table.connection(connection);
-    }
-    table
+    crate::db::table(M::META.table)
+        .connection(default_connection::<M>())
         .filter(col(M::META.key.name()).eq(key.clone()))
         .update(Values::new().set(EMBEDDING_COLUMN, vector))
         .await
@@ -513,6 +558,9 @@ fn import<M: Searchable>(fresh: bool) -> BoxFuture<'static, Result<Imported>> {
         }
         let target = engine::current().await?;
         let index = Index::of::<M>();
+        if target.is_some() || index.dimensions.is_some() {
+            on_default_connection::<M>(None)?;
+        }
         match &target {
             None if index.dimensions.is_none() => return Ok(Imported::Nothing),
             Some(target) if fresh => target.flush(&index).await?,

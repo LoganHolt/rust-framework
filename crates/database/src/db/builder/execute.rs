@@ -1292,7 +1292,8 @@ impl<M> Builder<M> {
     }
 
     /// The name of the connection the query runs on, when it resolves, for the models it reads.
-    pub(crate) fn connection_name(&self) -> Option<Arc<str>> {
+    #[doc(hidden)]
+    pub fn __connection_name(&self) -> Option<Arc<str>> {
         self.on.connection().ok().map(|connection| connection.name().into())
     }
 

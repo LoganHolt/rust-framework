@@ -26,7 +26,7 @@ impl<K: Clone> QueuedKey<K> {
         let connection = model.__connection().name().and_then(|name| {
             let is_default = match M::META.connection {
                 Some(default) => name == default,
-                None => name == crate::db::manager().configured_default_connection_name(),
+                None => name == crate::db::manager().__configured_default_connection_name(),
             };
             (!is_default).then(|| name.to_owned())
         });

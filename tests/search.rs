@@ -766,6 +766,83 @@ mod synced {
         Ok(())
     }
 
+    /// The index holds one document per key, and a sync reads its rows again from the model's
+    /// default connection, so rows from another connection aren't synced or searched.
+    #[tokio::test]
+    async fn rows_from_another_connection_are_not_synced_or_searched() {
+        let in_memory = || {
+            let mut connection = ConnectionConfig::new("sqlite::memory:");
+            connection.max_connections = 1;
+            connection
+        };
+        let builder = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_config(move |config, _| {
+                config.database.default = "app".into();
+                config.database.add_connection("app", in_memory());
+                config.database.add_connection("other", in_memory());
+            });
+        let app = with_memory(builder, SearchConfig::default()).create();
+
+        app.scope(async || {
+            create_tables().await?;
+            db::using_connection("other", create_tables()).await?;
+            let index = laravel::resolve::<Memory>().await?;
+            let refused = |result: laravel::Result<()>| {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("so rows from the `other` connection can't be synced to it or searched in it"),
+                    "{error}"
+                );
+            };
+            let titles = || {
+                let documents = index.documents("posts");
+                documents
+                    .iter()
+                    .map(|document| document["title"].clone())
+                    .collect::<Vec<_>>()
+            };
+            let mut first = create!(Post { ..new_post("First") }).await?;
+            assert_eq!(titles(), ["First"]);
+
+            let mut second = db::using_connection("other", async {
+                let mut second = create!(Post { ..new_post("Second") }).await?;
+                update!(second {
+                    title: "Second, edited"
+                })
+                .await?;
+                refused(search::sync(&second).await);
+                refused(search::sync(Post::query()).await);
+                refused(Post::search("First").get().await.map(drop));
+                // A row of the default connection still syncs from it.
+                update!(first { title: "First, edited" }).await?;
+                search::sync(&first).await?;
+                search::sync(Post::query().connection("app")).await?;
+                Ok::<_, laravel::Error>(second)
+            })
+            .await?;
+            assert_eq!(second.id, first.id);
+            assert_eq!(titles(), ["First, edited"]);
+
+            update!(second {
+                title: "Second, edited again"
+            })
+            .await?;
+            refused(search::sync(&second).await);
+            refused(search::sync(Post::query().connection("other")).await);
+            second.delete().await?;
+            assert_eq!(titles(), ["First, edited"]);
+
+            search::sync(Post::query()).await?;
+            assert_eq!(index.keys("posts"), [first.id]);
+            Post::search("First").get().await?;
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
     on_each_database! {
         writes_sync_the_index_through_indexed => "laravel_search_sync",
         import_and_flush_fill_and_empty_the_index => "laravel_search_import",
