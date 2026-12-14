@@ -427,7 +427,7 @@ pub(super) fn on_default_connection<M: Searchable>(connection: Option<&str>) -> 
 /// writes embeddings to.
 fn default_connection<M: Searchable>() -> String {
     M::META.connection.map_or_else(
-        || crate::db::manager().__configured_default_connection_name(),
+        || crate::db::manager().configured_default_connection_name(),
         str::to_owned,
     )
 }
