@@ -13,6 +13,7 @@
 - [Prompting for input](#prompting-for-input)
     - [Validating answers](#validating-answers)
     - [Menus](#menus)
+    - [Searching](#searching)
     - [Autocomplete and multiline answers](#autocomplete-and-multiline-answers)
     - [Running unattended](#running-unattended)
 - [Showing progress](#showing-progress)
@@ -520,7 +521,7 @@ let roles = console
     .await?;
 ```
 
-Defaults match an option's value rather than its index. Chain `.searchable()` on either menu to let users filter options by typing, and `.required(true)` on `multiselect` to require at least one selection.
+Defaults match an option's value rather than its index. Chain `.searchable()` on either menu to let users filter options by typing, and `.required(true)` on `multiselect` to require at least one selection. To pick from a large table, use a [search prompt](#searching) instead.
 
 When you want an option's display label to differ from its returned value, pass `Choice` items. Each `Choice` can also include a hint and preserves your value's Rust type, like an enum:
 
@@ -548,6 +549,32 @@ let environment = console
 ```
 
 Defaults, validation callbacks, and scripted test answers all operate on the underlying choice values rather than their display labels.
+
+<a name="searching"></a>
+### Searching
+
+A `searchable` menu filters options that are already loaded, so picking one user from thousands would mean loading every user first. Use `search` to query the options as the user types instead. Laravel calls your closure with the current input, starting with an empty string when the prompt opens, and lists the `Choice` items it returns. Like `choice`, `search` returns the selected option's value:
+
+```rust
+use laravel::console::Choice;
+
+let user_id = console
+    .search("Which user?", |query: String| async move {
+        let users = User::query()
+            .filter(User::name.contains(&query))
+            .limit(10)
+            .get()
+            .await?;
+
+        Ok(users.into_iter().map(|user| Choice::new(user.id, user.name)))
+    })
+    .placeholder("Search by name")
+    .await?;
+```
+
+Laravel waits for each search before redrawing the prompt, so limit the number of results and keep the query fast. If the closure returns an error, the prompt fails with `PromptError::Search`.
+
+Search prompts can't have a default, so they fail with `PromptError::NonInteractive` when the command [runs unattended](#running-unattended). Accept the value as a command argument as well, and only prompt when it's missing.
 
 <a name="autocomplete-and-multiline-answers"></a>
 ### Autocomplete and multiline answers
@@ -861,7 +888,7 @@ async fn it_creates_a_user(app: Application) {
 }
 ```
 
-Use `expects_choice` and `expects_multiselect` for menus, passing the underlying choice values (like `Environment::Staging`). Once you script any answer, you must script every prompt the command asks; the test fails on an unused expectation, an unexpected prompt, or an answer rejected by validation. Without scripted answers, each prompt uses its default.
+Use `expects_choice` and `expects_multiselect` for menus, passing the underlying choice values (like `Environment::Staging`). For search prompts, `expects_search` takes the text to search for and the value to pick, like `.expects_search("Which user?", "tay", 1)`. Laravel runs your search with that text, and the test fails if the value isn't among the results. Once you script any answer, you must script every prompt the command asks; the test fails on an unused expectation, an unexpected prompt, or an answer rejected by validation. Without scripted answers, each prompt uses its default.
 
 To test signal traps, send a simulated signal with `sends_signal`:
 
