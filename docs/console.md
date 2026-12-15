@@ -572,7 +572,28 @@ let user_id = console
     .await?;
 ```
 
-Laravel waits for each search before redrawing the prompt, so limit the number of results and keep the query fast. If the closure returns an error, the prompt fails with `PromptError::Search`.
+Laravel waits for each search before redrawing the prompt, so limit the number of results and keep the query fast. If the closure returns an error, the prompt fails with `PromptError::Search`. You may also chain `.validate(..)` to check the selected value before the prompt accepts it:
+
+```rust
+let user_id = console
+    .search("Which user?", |query: String| async move {
+        let users = User::query()
+            .filter(User::name.contains(&query))
+            .limit(10)
+            .get()
+            .await?;
+
+        Ok(users.into_iter().map(|user| Choice::new(user.id, user.name)))
+    })
+    .validate(|&id| {
+        if id == 1 {
+            Err("That user is protected.")
+        } else {
+            Ok(())
+        }
+    })
+    .await?;
+```
 
 Search prompts can't have a default, so they fail with `PromptError::NonInteractive` when the command [runs unattended](#running-unattended). Accept the value as a command argument as well, and only prompt when it's missing.
 
@@ -612,7 +633,7 @@ let description = console.ask("Describe your project").multiline().await?;
 <a name="running-unattended"></a>
 ### Running unattended
 
-When a deploy script or cron job runs your command, nobody is present to answer interactive prompts. Pass `--no-interaction` (`-n`) to automatically answer every prompt with its default value. Laravel also enters non-interactive mode automatically when stdin is not attached to a terminal. Every prompt (including confirmations) must define a `.default(..)` in non-interactive mode, or the command fails with `PromptError::NonInteractive`.
+When a deploy script or cron job runs your command, nobody is present to answer interactive prompts. Pass `--no-interaction` (`-n`) to automatically answer every prompt with its default value. Laravel also enters non-interactive mode automatically when stdin is not attached to a terminal. Every prompt that runs in non-interactive mode (including confirmations) needs a `.default(..)`, or the command fails with `PromptError::NonInteractive`. Because `search` prompts can't have a default, skip them when the caller supplies the value on the command line.
 
 Because `--quiet` does not disable prompts on its own, pass both flags for fully unattended runs:
 

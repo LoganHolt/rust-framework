@@ -7,8 +7,9 @@ use futures_util::future::BoxFuture;
 use super::{Answer, ExpectedKind, Input, PromptError, PromptState, Validation, read};
 use crate::console::Console;
 
-/// A menu option for [`Console::choice`](super::Console::choice) and
-/// [`Console::multiselect`](super::Console::multiselect).
+/// A menu option for [`Console::choice`](super::Console::choice),
+/// [`Console::multiselect`](super::Console::multiselect), and
+/// [`Console::search`](super::Console::search).
 ///
 /// An option has the value the prompt returns, the label it shows, and an optional hint. The
 /// value may be any `Clone + Eq + Send + 'static` type, such as an enum, without converting it to

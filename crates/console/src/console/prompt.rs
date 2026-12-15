@@ -121,7 +121,8 @@ impl<F: Fn(&str) -> Vec<String> + Send + Sync + 'static> Suggest for F {
 /// A text or confirmation prompt from [`Console::ask`] or [`Console::confirm`].
 ///
 /// Set its options, then await it for the answer or a [`PromptError`]. Passwords use
-/// [`PasswordPrompt`], and menus use [`ChoicePrompt`] and [`MultiselectPrompt`].
+/// [`PasswordPrompt`], menus use [`ChoicePrompt`] and [`MultiselectPrompt`], and live searches
+/// use [`SearchPrompt`].
 ///
 /// Prompts write to stderr and read input on a blocking thread. If you drop the future early,
 /// that thread keeps waiting for input. Without a terminal, or with `--no-interaction`, the prompt
@@ -479,6 +480,7 @@ impl<'a, T> PromptState<'a, T> {
             let answer = answer(console, &question, input, default, validation).await;
 
             if let Err(error) = &answer
+                && !matches!(error, PromptError::Search { .. })
                 && !console.no_interaction
                 && let Some(script) = &mut console.script
             {
@@ -537,13 +539,16 @@ async fn ask_terminal<T: Send + 'static, I: Input<T> + 'static>(
     validation: Validation<T>,
 ) -> Result<T, PromptError> {
     let context = crate::context::Context::current();
+    let span = tracing::Span::current();
 
     tokio::task::spawn_blocking(move || {
-        let ask = || interact(&question, &input, default, &validation);
-        match context {
-            Some(context) => context.sync_scope(ask),
-            None => ask(),
-        }
+        span.in_scope(|| {
+            let ask = || interact(&question, &input, default, &validation);
+            match context {
+                Some(context) => context.sync_scope(ask),
+                None => ask(),
+            }
+        })
     })
     .await
     .map_err(|error| io::Error::other(format!("prompt worker failed: {error}")))?

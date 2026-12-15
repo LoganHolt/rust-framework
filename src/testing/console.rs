@@ -214,7 +214,9 @@ impl TestCommand {
     ///
     /// The prompt runs its search with `query`, as it would after the user typed it. The answer
     /// must be one of the results and have their value type, as with
-    /// [`expects_choice`](Self::expects_choice).
+    /// [`expects_choice`](Self::expects_choice). If the search closure itself returns an error,
+    /// the prompt returns [`PromptError::Search`](crate::console::PromptError::Search) to the
+    /// command instead of panicking the test.
     ///
     /// ```no_run
     /// use laravel::testing::MakesConsoleRequests;
