@@ -23,14 +23,14 @@ use super::dispatch::DomainParams;
 use super::domain::Domain;
 use super::handler::{HandlerId, RouteHandler};
 use super::model::__Parameter;
-use super::pattern::{Placeholder, Segment, encode_text};
+use super::pattern::{Placeholder, Segment, encode_text, placeholders};
 use super::router::{ANY, Route, ScopedBindings, Target, method_filter};
 use super::url::{Params, encode_path, encode_segment};
 use crate::context::{Context, Internals};
 use crate::error::{Error, Result, abort};
 use crate::head::Head;
 use crate::http::middleware::limits::{self, Limits, RouteLimits};
-use crate::http::{MiddlewareConfig, MiddlewareGroup, call_next};
+use crate::http::{MiddlewareConfig, MiddlewareGroup, SecurityRequirement, call_next};
 
 /// The middleware group a route file's routes belong to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +178,63 @@ pub struct RouteInfo {
     pub handler: String,
     /// The type names of the route's middleware, outermost first.
     pub middleware: Vec<String>,
+    #[serde(skip)]
+    handler_id: Option<HandlerId>,
+    #[serde(skip)]
+    explicit_methods: Vec<Method>,
+    #[serde(skip)]
+    security: Vec<SecurityRequirement>,
+}
+
+/// The registered route behind the display values in `route:list`.
+pub trait RouteInfoInternals {
+    /// The handler used for URL generation. Fallbacks and other targets have none.
+    fn handler_id(&self) -> Option<HandlerId>;
+
+    /// The registered methods, before `route:list` adds implicit `HEAD` or shows `ANY`.
+    fn explicit_methods(&self) -> &[Method];
+
+    /// The encoded path with a plain `{name}` for each parameter, including optional ones.
+    fn path_template(&self) -> String;
+
+    /// The path parameters in URI order, excluding domain parameters.
+    fn placeholders(&self) -> impl Iterator<Item = Placeholder<'_>>;
+
+    /// Each authentication middleware the request passes through, outermost first.
+    fn security(&self) -> &[SecurityRequirement];
+}
+
+impl RouteInfoInternals for RouteInfo {
+    fn handler_id(&self) -> Option<HandlerId> {
+        self.handler_id
+    }
+
+    fn explicit_methods(&self) -> &[Method] {
+        &self.explicit_methods
+    }
+
+    fn path_template(&self) -> String {
+        let mut path = String::with_capacity(self.uri.len());
+        for segment in self.uri.split('/').skip(1) {
+            let Segment { text, placeholder } = Segment::parse(segment);
+            path.push('/');
+            path.push_str(&encode_text(&text));
+            if let Some(parameter) = placeholder {
+                path.push('{');
+                path.push_str(parameter.name);
+                path.push('}');
+            }
+        }
+        path
+    }
+
+    fn placeholders(&self) -> impl Iterator<Item = Placeholder<'_>> {
+        placeholders(&self.uri)
+    }
+
+    fn security(&self) -> &[SecurityRequirement] {
+        &self.security
+    }
 }
 
 /// The application's routes, including fallbacks, from
@@ -237,9 +294,17 @@ impl RouteTable {
                 .chain(route.middleware.names())
                 .map(str::to_owned)
                 .collect(),
+            handler_id: route.target.handler(),
+            explicit_methods: route.methods.clone(),
+            security: middleware
+                .global
+                .security()
+                .chain(group_middleware.security())
+                .chain(route.middleware.security())
+                .collect(),
         };
 
-        if let Some(handler) = route.target.handler() {
+        if let Some(handler) = info.handler_id {
             if !self.handlers.contains_key(&handler) {
                 for name in names(handler.name) {
                     self.names.entry(name).or_default().push(handler);
@@ -806,7 +871,9 @@ fn identity(route: &Route) -> Arc<RouteIdentity> {
         group: route.group,
         head: (!route.head.is_empty()).then(|| Arc::new(route.head.clone())),
         scoped_bindings: route.scoped_bindings,
-        fields: super::pattern::fields(&route.uri),
+        fields: placeholders(&route.uri)
+            .filter_map(|parameter| Some((parameter.name.to_owned(), parameter.field?.to_owned())))
+            .collect(),
         extractors: Arc::clone(&route.extractors),
         location: route.location,
     })
@@ -1058,13 +1125,8 @@ fn check(route: &Route, domain: Option<&Domain>, problems: &mut Vec<String>) -> 
             return None;
         }
     };
-    let path_parameters: Vec<_> = route
-        .uri
-        .split('/')
-        .filter_map(|segment| {
-            let placeholder = Segment::parse(segment).placeholder?;
-            Some((placeholder.name, placeholder.optional))
-        })
+    let path_parameters: Vec<_> = placeholders(&route.uri)
+        .map(|parameter| (parameter.name, parameter.optional))
         .collect();
     if let Some(domain) = domain {
         for name in domain

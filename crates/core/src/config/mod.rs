@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 
+pub mod api;
 pub mod app;
 pub mod broadcasting;
 pub mod cache;
@@ -256,6 +257,8 @@ macro_rules! sections {
 }
 
 sections! {
+    /// The title, version, and server of the OpenAPI document.
+    api: api::Api,
     /// The application's name, environment, URL, and encryption key.
     app: app::App,
     /// The named broadcast connections, and the queue that delivers broadcast events.

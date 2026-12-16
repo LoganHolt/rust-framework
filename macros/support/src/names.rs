@@ -1,16 +1,34 @@
-//! The input names that serde deserializes each field from, mirroring serde's rename rules.
+//! The names and visibility of Serde fields and variants in each direction.
 
 use syn::{Attribute, Expr, LitStr, Token};
 
 #[derive(Default)]
-pub(super) struct Names {
-    pub(super) rename: Option<String>,
-    pub(super) rename_all: Option<LitStr>,
-    pub(super) aliases: Vec<String>,
-    pub(super) skip: bool,
+pub struct Names {
+    pub rename: Option<String>,
+    pub rename_all: Option<LitStr>,
+    pub aliases: Vec<String>,
+    pub skip: bool,
+    pub skip_if: Option<String>,
+    pub deny_unknown_fields: bool,
+    pub custom: Option<syn::Path>,
 }
 
-pub(super) fn names(attrs: &[Attribute]) -> syn::Result<Names> {
+impl Names {
+    pub fn input(attrs: &[Attribute]) -> syn::Result<Self> {
+        parse(
+            attrs,
+            "deserialize",
+            "skip_deserializing",
+            &["deserialize_with", "from", "try_from"],
+        )
+    }
+
+    pub fn output(attrs: &[Attribute]) -> syn::Result<Self> {
+        parse(attrs, "serialize", "skip_serializing", &["serialize_with", "into"])
+    }
+}
+
+fn parse(attrs: &[Attribute], direction: &str, skip: &str, conversions: &[&str]) -> syn::Result<Names> {
     let mut names = Names::default();
     for attr in attrs.iter().filter(|attr| attr.path().is_ident("serde")) {
         attr.parse_nested_meta(|meta| {
@@ -21,7 +39,7 @@ pub(super) fn names(attrs: &[Attribute]) -> syn::Result<Names> {
                 } else {
                     meta.parse_nested_meta(|meta| {
                         let text = meta.value()?.parse::<LitStr>()?;
-                        if meta.path.is_ident("deserialize") {
+                        if meta.path.is_ident(direction) {
                             value = Some(text);
                         }
                         Ok(())
@@ -34,17 +52,14 @@ pub(super) fn names(attrs: &[Attribute]) -> syn::Result<Names> {
                         names.rename_all = Some(value);
                     }
                 }
-            } else if meta.path.is_ident("alias") {
+            } else if direction == "deserialize" && meta.path.is_ident("alias") {
                 names.aliases.push(meta.value()?.parse::<LitStr>()?.value());
-            } else if meta.path.is_ident("skip") || meta.path.is_ident("skip_deserializing") {
+            } else if meta.path.is_ident("skip") || meta.path.is_ident(skip) {
                 names.skip = true;
-            } else if ["flatten", "deserialize_with", "with", "from", "try_from", "transparent"]
-                .iter()
-                .any(|name| meta.path.is_ident(name))
-            {
-                return Err(meta.error(
-                    "`Validate` doesn't support this serde attribute; declare the fields directly, or give the field its own type that derives `Newtype`",
-                ));
+            } else if direction == "serialize" && meta.path.is_ident("skip_serializing_if") {
+                names.skip_if = Some(meta.value()?.parse::<LitStr>()?.value());
+            } else if meta.path.is_ident("deny_unknown_fields") {
+                names.deny_unknown_fields = true;
             } else if meta.input.peek(Token![=]) {
                 let _: Expr = meta.value()?.parse()?;
             } else if meta.input.peek(syn::token::Paren) {
@@ -53,13 +68,20 @@ pub(super) fn names(attrs: &[Attribute]) -> syn::Result<Names> {
                     Ok(())
                 })?;
             }
+            if ["flatten", "with", "transparent", "tag", "untagged", "other"]
+                .iter()
+                .chain(conversions)
+                .any(|name| meta.path.is_ident(name))
+            {
+                names.custom = Some(meta.path);
+            }
             Ok(())
         })?;
     }
     Ok(names)
 }
 
-pub(super) fn rename(name: &str, case: Option<&LitStr>) -> syn::Result<String> {
+pub fn rename(name: &str, case: Option<&LitStr>) -> syn::Result<String> {
     let Some(case) = case else {
         return Ok(name.to_owned());
     };

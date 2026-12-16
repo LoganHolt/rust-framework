@@ -1,0 +1,356 @@
+use axum::extract::FromRequestParts;
+use laravel::api::{Schemas, document};
+use laravel::config::database::ConnectionConfig;
+use laravel::db;
+use laravel::model::{BelongsTo, HasMany, model};
+use laravel::pagination::Paginator;
+use laravel::testing::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::support::{on_each_database, statements};
+
+#[derive(Clone, Debug, Serialize, Deserialize, Enum, laravel::ApiSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Active,
+    Archived,
+}
+
+#[model]
+pub struct Project {
+    pub id: i64,
+    pub team_id: i64,
+    pub owner_id: Option<i64>,
+    pub display_name: String,
+    pub status: Status,
+    #[belongs_to]
+    pub owner: BelongsTo<Option<Owner>>,
+    #[has_many(filter = Invoice::sent.eq(true))]
+    pub invoices: HasMany<Invoice>,
+}
+
+#[model]
+pub struct Owner {
+    pub id: i64,
+    pub name: String,
+    pub email: String,
+}
+
+#[model]
+pub struct Invoice {
+    pub id: i64,
+    pub project_id: i64,
+    pub team_id: i64,
+    pub sent: bool,
+    pub paid: bool,
+    #[belongs_to]
+    pub project: BelongsTo<Project>,
+}
+
+#[laravel::resource(model = Owner)]
+struct OwnerResource {
+    name: String,
+}
+
+#[laravel::resource(model = Invoice)]
+struct InvoiceResource {
+    id: i64,
+    #[include]
+    project: ProjectSummary,
+}
+
+#[laravel::resource(model = Project)]
+struct ProjectSummary {
+    id: i64,
+}
+
+#[laravel::resource(model = Project)]
+#[serde(rename_all = "camelCase")]
+struct ProjectResource {
+    #[filterable]
+    id: i64,
+    #[sortable]
+    #[filterable]
+    display_name: String,
+    #[filterable]
+    status: Status,
+    #[include]
+    owner: Option<OwnerResource>,
+    #[include(limit = 2)]
+    #[serde(rename = "bills")]
+    invoices: Vec<InvoiceResource>,
+}
+
+#[laravel::endpoint]
+async fn index(query: ApiQuery<ProjectResource>) -> laravel::Result<Json<Paginator<ProjectResource>>> {
+    let query = query
+        .constrain(ProjectResource::invoices, Invoice::team_id.eq(1))
+        .constrain(ProjectResource::invoices, Invoice::paid.eq(false));
+    let projects = Project::query()
+        .filter(Project::team_id.eq(1))
+        .apply(query)
+        .paginate(2)
+        .await?;
+
+    Ok(Json(projects))
+}
+
+#[laravel::endpoint]
+async fn show(project: Project) -> Json<ProjectResource> {
+    Json(ProjectResource::from(project))
+}
+
+async fn preview(query: ApiQuery<ProjectResource>) -> laravel::Result<Json<Vec<ProjectResource>>> {
+    if query.includes(ProjectResource::invoices) {
+        return Err(laravel::abort(403));
+    }
+
+    Ok(Json(
+        Project::query()
+            .filter(Project::team_id.eq(1))
+            .with_where(Project::owner, Owner::id.ne(7))
+            .apply(query)
+            .get()
+            .await?,
+    ))
+}
+
+fn app(connection: ConnectionConfig) -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(move |config, _| {
+            config.database.default = "app".into();
+            config.database.add_connection("app", connection);
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/projects", index);
+                route.get("/projects/{project}", show);
+                route.get("/preview", preview);
+            });
+        })
+        .create()
+}
+
+async fn seed() -> laravel::Result<()> {
+    let connection = db::default_connection()?;
+    for statement in [
+        "CREATE TABLE projects (id BIGINT PRIMARY KEY, team_id BIGINT, owner_id BIGINT, display_name TEXT, status TEXT)",
+        "CREATE TABLE owners (id BIGINT PRIMARY KEY, name TEXT, email TEXT)",
+        "CREATE TABLE invoices (id BIGINT PRIMARY KEY, project_id BIGINT, team_id BIGINT, sent BOOLEAN, paid BOOLEAN)",
+        "INSERT INTO owners VALUES (7, 'Sam', 'sam@example.com')",
+        "INSERT INTO projects VALUES (1, 1, 7, 'Zephyr', 'active'), (2, 1, NULL, 'Zephyr', 'active'),
+          (3, 1, 7, 'Atlas', 'active'), (4, 1, 7, 'Archive', 'archived'), (5, 2, 7, 'Zephyr', 'active')",
+        "INSERT INTO invoices VALUES (1, 1, 1, true, false), (2, 1, 2, true, false), (3, 1, 1, false, false),
+          (4, 1, 1, true, true), (5, 1, 1, true, false), (6, 2, 2, true, false), (7, 3, 1, true, false)",
+    ] {
+        connection.query(statement).statement().await?;
+    }
+
+    Ok(())
+}
+
+on_each_database! {
+    scoped_pages_load_only_requested_fields_and_keep_filters_in_links => "api_projects",
+    collections_are_bounded_per_parent_and_never_truncated => "api_collections",
+}
+
+async fn scoped_pages_load_only_requested_fields_and_keep_filters_in_links(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        seed().await?;
+        let path = "/projects?filter%5Bstatus%5D=active&sort=-displayName&include=owner,bills";
+        let (page, sql) = statements(async || Ok(app.get(path).await.assert_ok().json())).await?;
+        assert_eq!(sql.len(), 4, "count, page, owners and invoices: {sql:#?}");
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["last_page"], 2);
+        assert_eq!(page["data"], json!([
+            {"id": 1, "displayName": "Zephyr", "status": "active", "owner": {"name": "Sam"}, "bills": [{"id": 1}, {"id": 5}]},
+            {"id": 2, "displayName": "Zephyr", "status": "active", "owner": null, "bills": []}
+        ]));
+
+        let next = page["next_page_url"].as_str().unwrap();
+        let (page, sql) = statements(async || Ok(app.get(next).await.assert_ok().json())).await?;
+        assert_eq!(sql.len(), 4, "one parent needs the same queries as two: {sql:#?}");
+        assert_eq!(page["current_page"], 2);
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["data"], json!([
+            {"id": 3, "displayName": "Atlas", "status": "active", "owner": {"name": "Sam"}, "bills": [{"id": 7}]}
+        ]));
+
+        let page = app.get("/projects?filter[status]=active&sort=displayName").await.assert_ok().json();
+        assert_eq!(page["data"][0]["id"], 3);
+        app.get("/preview?filter[id]=1&filter[displayName]=Zephyr").await.assert_ok().assert_exact_json(json!([
+            {"id": 1, "displayName": "Zephyr", "status": "active"}
+        ]));
+        app.get("/preview?filter[id]=1&include=owner").await.assert_ok().assert_exact_json(json!([
+            {"id": 1, "displayName": "Zephyr", "status": "active", "owner": null}
+        ]));
+        app.get("/preview?filter[id]=1&filter[displayName]=Atlas").await.assert_ok().assert_exact_json(json!([]));
+
+        Ok(())
+    }).await
+}
+
+async fn collections_are_bounded_per_parent_and_never_truncated(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        seed().await?;
+        db::query!("INSERT INTO invoices VALUES (8, 2, 1, true, false), (9, 2, 1, true, false)")
+            .statement()
+            .await?;
+        let page = app.get("/projects?include=bills").await.assert_ok().json();
+        assert_eq!(page["data"][0]["bills"], json!([{"id": 1}, {"id": 5}]));
+        assert_eq!(page["data"][1]["bills"], json!([{"id": 8}, {"id": 9}]));
+
+        db::query!("INSERT INTO invoices VALUES (10, 2, 1, true, false)")
+            .statement()
+            .await?;
+        app.get("/projects?include=bills").await.assert_bad_request();
+        app.get("/projects?include=bills&page=2").await.assert_ok();
+        app.get("/projects").await.assert_ok();
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn nullable_includes_distinguish_omitted_absent_and_present() -> laravel::Result<()> {
+    let app = app(ConnectionConfig::new("sqlite::memory:"));
+    app.scope(async || {
+        seed().await?;
+        let project = Project::query()
+            .with((Project::owner, Project::invoices))
+            .find_or_fail(1)
+            .await?;
+        let plain = ProjectResource::from(project);
+        assert!(plain.owner.is_none());
+        assert!(plain.invoices.is_none());
+        assert_eq!(
+            json!(plain),
+            json!({"id": 1, "displayName": "Zephyr", "status": "active"})
+        );
+
+        let mut parts = axum::http::Request::get("/projects?include=owner")
+            .body(())?
+            .into_parts()
+            .0;
+        let query = ApiQuery::<ProjectResource>::from_request_parts(&mut parts, &()).await?;
+        let rows = Project::query()
+            .filter(Project::team_id.eq(1))
+            .apply(query)
+            .get()
+            .await?;
+        let owner: &Option<Option<OwnerResource>> = &rows[0].owner;
+        assert_eq!(owner.as_ref().unwrap().as_ref().unwrap().name, "Sam");
+        assert!(matches!(rows[1].owner, Some(None)));
+        assert!(rows[1].invoices.is_none());
+
+        let mut parts = axum::http::Request::get("/invoices?include=project")
+            .body(())?
+            .into_parts()
+            .0;
+        let query = ApiQuery::<InvoiceResource>::from_request_parts(&mut parts, &()).await?;
+        let invoices = Invoice::query().filter(Invoice::id.eq(7)).apply(query).get().await?;
+        assert_eq!(json!(invoices), json!([{"id": 7, "project": {"id": 3}}]));
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn invalid_requests_and_denied_includes_run_no_queries() -> laravel::Result<()> {
+    let app = app(ConnectionConfig::new("sqlite::memory:"));
+    app.scope(async || {
+        let ((), sql) = statements(async || {
+            app.get("/preview?include=owner,bills").await.assert_forbidden();
+            for query in [
+                "filter[team_id]=2",
+                "filter[status]=unknown",
+                "filter[id]=1.5",
+                "filter[id][gt]=1",
+                "filter[id]=1&filter%5Bid%5D=2",
+                "filter[displayName]=%ff",
+                "filter[displayName]=%ZZ",
+                "sort=display_name",
+                "sort=status",
+                "sort=displayName,-displayName",
+                "sort=displayName&sort=displayName",
+                "include=invoices",
+                "include=owner,",
+                "include=bills.project",
+                "include=bills,bills",
+                "include=",
+                "page=0",
+                "page=no",
+                "page=1&page=2",
+                "fields=id",
+            ] {
+                app.get(format!("/projects?{query}")).await.assert_bad_request();
+            }
+            Ok(())
+        })
+        .await?;
+        assert!(sql.is_empty(), "{sql:#?}");
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_reference_uses_the_public_names_for_queries_and_paginated_results() -> laravel::Result<()> {
+    let app = app(ConnectionConfig::new("sqlite::memory:"));
+    let spec = app.scope(async || document()).await?;
+    let list = &spec["paths"]["/projects"]["get"];
+    let params = list["parameters"].as_array().unwrap();
+    let parameter = |name: &str| params.iter().find(|p| p["name"] == name).unwrap();
+    assert_eq!(parameter("filter[displayName]")["schema"]["type"], "string");
+    assert_eq!(
+        parameter("sort")["schema"]["enum"],
+        json!(["displayName", "-displayName"])
+    );
+    assert_eq!(
+        parameter("include")["schema"]["items"]["enum"],
+        json!(["owner", "bills"])
+    );
+    assert_eq!(parameter("include")["explode"], false);
+    assert_eq!(parameter("page")["schema"]["default"], 1);
+
+    let page = &list["responses"]["200"]["content"]["application/json"]["schema"];
+    let resolve = |schema: &serde_json::Value| {
+        spec.pointer(schema["$ref"].as_str().unwrap().trim_start_matches('#'))
+            .unwrap()
+    };
+    let schema = resolve(&page["properties"]["data"]["items"]);
+    assert_eq!(schema["required"], json!(["id", "displayName", "status"]));
+    assert_eq!(schema["properties"]["owner"]["anyOf"][1], json!({"type": "null"}));
+    assert_eq!(schema["properties"]["bills"]["type"], "array");
+    let invoice = resolve(&schema["properties"]["bills"]["items"]);
+    assert!(invoice["properties"].get("project").is_none());
+
+    let show = &spec["paths"]["/projects/{project}"]["get"];
+    assert_eq!(show["parameters"][0]["schema"]["type"], "integer");
+    assert!(show["responses"].get("404").is_some());
+    let project = resolve(&show["responses"]["200"]["content"]["application/json"]["schema"]);
+    assert!(project["properties"].get("bills").is_none());
+
+    Ok(())
+}
+
+#[test]
+fn plain_resources_publish_the_json_the_handler_builds() -> laravel::Result<()> {
+    #[laravel::resource]
+    struct Summary {
+        #[serde(rename = "openProjects")]
+        open_projects: u32,
+    }
+
+    let response = Summary { open_projects: 4 };
+    assert_eq!(json!(response), json!({"openProjects": 4}));
+    let mut schemas = Schemas::default();
+    let output = schemas.output::<Summary>()?;
+    assert_eq!(schemas.resolve(&output)?["required"], json!(["openProjects"]));
+
+    Ok(())
+}

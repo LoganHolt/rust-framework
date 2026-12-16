@@ -96,6 +96,8 @@ pub async fn index() -> laravel::Result<Json<Vec<User>>> {
 
 Any field marked `#[serde(skip)]` is left out of the JSON output. Your application's `User` model skips its `password` and `remember_token` fields this way, so they aren't exposed in JSON responses.
 
+If other applications depend on this response, you may prefer to list the fields you want to share. An [API resource](api.md#writing-resources) lets you add a column to the model without changing the JSON your clients receive.
+
 <a name="html"></a>
 ### HTML
 

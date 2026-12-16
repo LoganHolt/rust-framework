@@ -2,6 +2,8 @@
 
 mod support;
 
+mod api;
+mod api_schema;
 mod authentication;
 mod authorization;
 mod broadcast;

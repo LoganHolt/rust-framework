@@ -383,6 +383,8 @@ async fn builtins_and_custom_commands_share_help_and_listings() {
     for name in [
         "mail:send",
         "email:send",
+        "api:docs",
+        "api:export",
         "route:list",
         "key:generate",
         "cache:clear",
@@ -449,6 +451,9 @@ async fn listings_sort_commands_under_their_first_namespace_and_hide_private_com
         "migrate",
         "serve",
         "zebra",
+        "api",
+        "api:docs",
+        "api:export",
         "cache",
         "cache:clear",
         "cache:prune",
@@ -551,6 +556,9 @@ async fn listings_sort_commands_under_their_first_namespace_and_hide_private_com
 async fn builtin_arguments_are_typed_and_validated() {
     let app = configure().create();
     for command in [
+        "api:docs --host 0.0.0.0",
+        "api:docs --port 65536",
+        "api:export",
         "route:list --unknown",
         "route:list --path",
         "route:list --json=yes",
@@ -569,6 +577,64 @@ async fn builtin_arguments_are_typed_and_validated() {
         assert!(result.output().is_empty(), "{command}");
         assert!(!result.error_output().is_empty(), "{command}");
     }
+}
+
+#[tokio::test]
+async fn api_export_writes_the_current_document_under_the_application_base_path() {
+    let root = crate::support::TempDir::new("api-export");
+    let app = Application::configure().for_testing(&root).create();
+    let document = app.scope(async || laravel::api::document().unwrap()).await;
+
+    let result = app.command("api:export --output docs/openapi.json").await;
+    result.assert_successful();
+    assert!(result.output().is_empty());
+    assert_eq!(
+        result.error_output(),
+        "OpenAPI document written to `docs/openapi.json`.\n"
+    );
+    let file = root.join("docs/openapi.json");
+    let first = std::fs::read(&file).unwrap();
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&first).unwrap(), document);
+
+    root.write("docs/api/authentication.mdx", "Obtaining a token");
+    root.write("docs/openapi.json", "old");
+    app.command("api:export --output docs/openapi.json -q")
+        .await
+        .assert_successful()
+        .assert_no_output();
+    assert_eq!(std::fs::read(&file).unwrap(), first);
+    assert_eq!(
+        std::fs::read_to_string(root.join("docs/api/authentication.mdx")).unwrap(),
+        "Obtaining a token"
+    );
+
+    app.command("api:export --output docs")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains(&format!("failed to write `{}`", root.join("docs").display()));
+}
+
+#[tokio::test]
+async fn api_docs_requires_a_local_binary_and_adds_no_routes_to_the_application() {
+    use laravel::testing::MakesHttpRequests;
+
+    let app = Application::configure().replace_env(Env::default()).create();
+    app.command("api:docs")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("requires `APP_ENV=local`");
+    for path in ["/", "/openapi.json", "/scalar.js"] {
+        app.get(path).await.assert_not_found();
+    }
+
+    let local = Application::configure()
+        .replace_env(Env::from_iter([("APP_ENV", "local")]))
+        .create();
+    local
+        .command("api:docs")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("requires the application's binary");
 }
 
 async fn users() -> &'static str {

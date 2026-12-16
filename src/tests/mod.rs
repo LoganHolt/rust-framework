@@ -10,6 +10,7 @@ mod event;
 mod http_sse;
 mod mail_attachment;
 mod mail_pending;
+mod route_info;
 mod slack_channel;
 mod sms_pending;
 mod workflow_store;

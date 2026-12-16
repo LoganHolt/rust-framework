@@ -4,18 +4,32 @@ use syn::parse::ParseStream;
 use syn::spanned::Spanned;
 use syn::{Data, DeriveInput, Fields, Type};
 
+use crate::syntax::names::{Names, rename};
 use crate::syntax::{option_inner, serde_default, sometimes_inner, type_argument};
 use builtins::field_method_ident;
 use entries::{Children, Entry, ItemSettings, ParsedRules, Scope, Target};
-use names::{names, rename};
 use settings::{Settings, settings};
 
 mod builtins;
 mod entries;
-mod names;
 mod settings;
 #[cfg(test)]
 mod tests;
+
+fn names(attrs: &[syn::Attribute]) -> syn::Result<Names> {
+    let names = Names::input(attrs)?;
+    if let Some(path) = &names.custom
+        && !path.is_ident("tag")
+        && !path.is_ident("untagged")
+        && !path.is_ident("other")
+    {
+        return Err(syn::Error::new_spanned(
+            path,
+            "`Validate` doesn't support this serde attribute; declare the fields directly, or give the field its own type that derives `Newtype`",
+        ));
+    }
+    Ok(names)
+}
 
 pub(crate) fn expand(mut input: DeriveInput) -> syn::Result<TokenStream> {
     if let Some(attr) = input.attrs.iter().find(|attr| attr.path().is_ident("transform")) {

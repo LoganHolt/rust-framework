@@ -82,6 +82,7 @@ extern crate self as laravel;
 ))]
 compile_error!("enable a database driver feature: `database-sqlite`, `database-postgres` or `database-mysql`");
 
+pub mod api;
 pub mod auth;
 pub mod broadcast;
 pub mod cache;
@@ -144,6 +145,26 @@ pub use axum;
 pub use laravel_core::__inventory;
 pub(crate) use laravel_core::*;
 
+/// Include a handler's routes in the [OpenAPI document](api::document).
+///
+/// The first paragraph of the handler's documentation becomes the summary. Use `id` to
+/// pin a client method name, `tag` to group endpoints, `example` for an example request
+/// body, and `response(status, Type, "description")` for a response the return type
+/// doesn't describe. Omit the type to give just a description. Explicit success responses
+/// replace the one inferred from the return type.
+///
+/// ```
+/// use laravel::http::Json;
+///
+/// /// Get the supported currencies
+/// #[laravel::endpoint(id = "listCurrencies", tag = "Billing")]
+/// pub async fn currencies() -> Json<Vec<String>> {
+///     Json(vec!["USD".into(), "EUR".into()])
+/// }
+/// ```
+pub use laravel_rust_http_macros::endpoint;
+
+pub use crate::api::ApiSchema;
 pub use crate::config::config;
 #[doc(inline)]
 pub use laravel_core::{
@@ -201,9 +222,35 @@ pub use laravel_rust_macros::embed;
 /// ```
 pub use laravel_rust_macros::test;
 
+/// Derive a JSON schema for a struct or fieldless enum.
+///
+/// [`Schemas`](crate::api::Schemas) uses the Serde names and skipped fields for each direction.
+/// An `Option<T>` may be absent on input. On output it may be `null`, but the key is present
+/// unless the field has a `skip_serializing_if` predicate. For custom representations,
+/// implement [`ApiSchema`](trait@crate::ApiSchema) directly.
+///
+/// ```
+/// use laravel::api::Schemas;
+///
+/// #[derive(serde::Serialize, laravel::ApiSchema)]
+/// struct Project {
+///     name: String,
+///     #[serde(skip_serializing_if = "Option::is_none")]
+///     owner: Option<String>,
+/// }
+///
+/// let mut schemas = Schemas::default();
+/// let project = schemas.output::<Project>()?;
+/// assert_eq!(schemas.resolve(&project)?["required"], serde_json::json!(["name"]));
+/// # Ok::<_, laravel::Error>(())
+/// ```
+pub use laravel_rust_validation_macros::ApiSchema;
+
 /// Declare a struct that a request fills.
 ///
-/// The struct derives `Deserialize` and [`Validate`](crate::validation::Validate). With
+/// The struct derives `Deserialize`, [`Validate`](crate::validation::Validate), and
+/// [`ApiSchema`](derive@ApiSchema). Laravel reads literal constraints such as `max_length(80)`
+/// without constructing validation rules or running default functions. With
 /// `fills = Model`, it also derives [`Fill`](crate::model::Fill) with `#[fills(Model)]`. Each
 /// [`Sometimes`](crate::validation::Sometimes) field gets `#[serde(default)]`, so deserializers
 /// outside the framework, such as `serde_json`, also decode a missing field as `Missing`. The
@@ -231,9 +278,26 @@ pub use laravel_rust_macros::test;
 /// ```
 pub use laravel_rust_http_macros::input;
 
+/// Declare a JSON response with a schema and an optional projection from a model.
+///
+/// ```
+/// #[laravel::resource]
+/// struct Greeting {
+///     message: String,
+/// }
+///
+/// let greeting = Greeting { message: "Welcome".into() };
+/// assert_eq!(serde_json::to_value(greeting).unwrap(), serde_json::json!({"message": "Welcome"}));
+/// ```
+///
+/// `#[laravel::resource(model = Project)]` also implements `From<Project>` for the resource.
+/// Each field takes the value of the model field with the same Rust name. `From` omits every
+/// `#[include]` field. Use `laravel::api::ApiQuery` to accept filters, sorting and includes.
+pub use laravel_rust_http_macros::api_resource as resource;
+
 /// Declare a struct that a request's query string fills.
 ///
-/// The struct derives `Deserialize`, [`Validate`](crate::validation::Validate), and
+/// The struct derives `Deserialize`, [`Validate`](crate::validation::Validate), [`ApiSchema`](derive@ApiSchema), and
 /// [`QueryInput`](crate::http::QueryInput), so handlers may extract it with
 /// [`Query<T>`](crate::http::Query) or read it with [`Request::query`](crate::http::Request::query).
 ///
@@ -261,6 +325,45 @@ pub use laravel_rust_http_macros::input;
 /// }
 /// ```
 pub use laravel_rust_http_macros::query;
+
+/// Describe how clients send credentials to a [request guard](auth::RequestGuard).
+///
+/// Use `bearer` for an `Authorization: Bearer` token or `api_key` for a key in a named
+/// header, such as `#[laravel::security(api_key, header = "X-API-Key")]`. The scheme name
+/// defaults to `bearer` or `apiKey`. Set `name` to distinguish schemes of the same kind.
+///
+/// The attribute only describes the credential. [`Authenticate::via`](auth::Authenticate::via)
+/// still runs the guard, and the guard still verifies the credential.
+///
+/// ```
+/// # #[derive(Clone, laravel::auth::Authenticatable)]
+/// # struct User {
+/// #     id: u64,
+/// #     password: Option<laravel::hash::PasswordHash>,
+/// #     remember_token: Option<laravel::auth::RememberToken>,
+/// # }
+/// # impl User {
+/// #     async fn for_token(_: &str) -> laravel::Result<Option<Self>> { Ok(None) }
+/// # }
+/// use laravel::auth::RequestGuard;
+/// use laravel::http::Request;
+///
+/// struct ApiTokens;
+///
+/// #[laravel::security(bearer, name = "apiToken")]
+/// impl RequestGuard for ApiTokens {
+///     type User = User;
+///
+///     async fn user(&self, request: &mut Request) -> laravel::Result<Option<User>> {
+///         let Some(token) = request.bearer_token() else {
+///             return Ok(None);
+///         };
+///
+///         User::for_token(token).await
+///     }
+/// }
+/// ```
+pub use laravel_rust_http_macros::security;
 
 /// Make a notification from the `impl` block that holds its `mail` and `sms` methods.
 ///

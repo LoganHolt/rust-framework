@@ -4,6 +4,8 @@
 
 extern crate proc_macro;
 
+pub mod names;
+
 use std::fmt::Display;
 
 use proc_macro2::{Span, TokenStream};

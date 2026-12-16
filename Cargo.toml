@@ -166,12 +166,14 @@ jiff.workspace = true
 laravel-vite-rust.workspace = true
 log.workspace = true
 minijinja = { workspace = true, optional = true }
+open.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
 percent-encoding.workspace = true
 regex.workspace = true
 rustls.workspace = true
+scalar_api_reference.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_urlencoded.workspace = true
@@ -312,6 +314,7 @@ minijinja = { version = "2", features = ["loader", "json", "urlencode", "loop_co
 multer = "=4.0.0-rc.1"
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs"] }
 num-bigint = "0.5"
+open = "5"
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
 # The exporter sends from the batch processor's own thread, so it needs the blocking client.
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "internal-logs"] }
@@ -327,6 +330,7 @@ rstest = { version = "0.26", default-features = false }
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "cache"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 rustls-native-certs = "0.8"
+scalar_api_reference = "0.2.40"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 serde_urlencoded = "0.7"

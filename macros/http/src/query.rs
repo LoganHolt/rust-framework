@@ -67,6 +67,7 @@ pub(crate) fn expand(_: NoArguments, mut item: ItemStruct) -> syn::Result<TokenS
                             #expr
                         }
                     });
+                    field.attrs.push(syn::parse_quote!(#[__laravel_default(#expr)]));
                     field.attrs.push(syn::parse_quote!(#[serde(default = #path)]));
                 }
             }
@@ -88,7 +89,9 @@ pub(crate) fn expand(_: NoArguments, mut item: ItemStruct) -> syn::Result<TokenS
             ::laravel::validation::__private::serde::Deserialize,
             ::laravel::validation::Validate,
             ::laravel::validation::__private::QueryInput,
+            ::laravel::ApiSchema,
         )]
+        #[__laravel_query]
         #[serde(crate = "::laravel::validation::__private::serde")]
         #item
         #defaults_impl

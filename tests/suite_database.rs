@@ -3,6 +3,8 @@
 mod support;
 
 #[cfg(feature = "database-sqlite")]
+mod api_query;
+#[cfg(feature = "database-sqlite")]
 mod database;
 #[cfg(feature = "database-sqlite")]
 mod database_joining;

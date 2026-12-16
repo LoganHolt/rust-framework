@@ -45,7 +45,7 @@ pub(crate) use laravel_core::config::*;
 pub use laravel_core::config::{__Builtin, __Minutes, __Registration, __Seconds, __configure, __split};
 #[doc(inline)]
 pub use laravel_core::config::{
-    Config, DriverSettings, Env, InvalidEnv, Section, UnknownValue, app, broadcasting, cache, cloud, config, cors,
+    Config, DriverSettings, Env, InvalidEnv, Section, UnknownValue, api, app, broadcasting, cache, cloud, config, cors,
     features, filesystems, hashing, logging, mail, queue, redis, reverb, section, server, session, slack, sms, social,
     workflow,
 };

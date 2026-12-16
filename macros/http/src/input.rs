@@ -53,7 +53,7 @@ pub(crate) fn expand(input: Input, mut item: ItemStruct) -> syn::Result<TokenStr
         .map(|model| quote!(#[derive(::laravel::model::Fill)] #[fills(#model)]));
 
     Ok(quote! {
-        #[derive(::laravel::validation::__private::serde::Deserialize, ::laravel::validation::Validate)]
+        #[derive(::laravel::validation::__private::serde::Deserialize, ::laravel::validation::Validate, ::laravel::ApiSchema)]
         #[serde(crate = "::laravel::validation::__private::serde")]
         #fill
         #item

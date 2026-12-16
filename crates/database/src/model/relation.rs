@@ -421,6 +421,27 @@ impl<M: Model, N: Model> Eager<M, N> {
     }
 }
 
+/// Adds a resource's constraints to an eager load without replacing the caller's filters.
+#[doc(hidden)]
+pub fn __with_bounded<M: Model, R: Relation<M>>(
+    query: Builder<M>,
+    relation: R,
+    condition: Option<Condition>,
+    limit: u64,
+) -> Builder<M> {
+    let name = relation.__relation().name();
+    let existing = query.eager.iter().find_map(|loader| {
+        let eager = loader.as_any().downcast_ref::<Eager<M, R::Related>>()?;
+        (eager.relation.name() == name).then(|| eager.related.query.clone())
+    });
+
+    query.with(relation.query(|related| {
+        let related = existing.unwrap_or(related);
+        let limit = related.select.limit.map_or(limit, |current| current.min(limit));
+        related.filter(condition).limit(limit)
+    }))
+}
+
 /// The query that loads a relation's rows, and whether it has clauses from [`Relation::query`].
 ///
 /// A later load of the same relation keeps these clauses unless it has clauses of its own.

@@ -140,11 +140,12 @@ impl<'a> Segment<'a> {
 /// A placeholder between braces: `{name}`, the wildcard `{*name}` that spans segments, or the
 /// optional `{name?}`. `{post:slug}` names the field that route model binding uses to find the
 /// post.
-pub(super) struct Placeholder<'a> {
-    pub(super) name: &'a str,
-    pub(super) field: Option<&'a str>,
-    pub(super) wildcard: bool,
-    pub(super) optional: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placeholder<'a> {
+    pub name: &'a str,
+    pub field: Option<&'a str>,
+    pub wildcard: bool,
+    pub optional: bool,
 }
 
 impl<'a> Placeholder<'a> {
@@ -187,14 +188,8 @@ impl<'a> Placeholder<'a> {
     }
 }
 
-/// The fields that a URI's parameters name, as `{post:slug}` names `slug` for `post`.
-pub(super) fn fields(uri: &str) -> Vec<(String, String)> {
-    uri.split('/')
-        .filter_map(|segment| {
-            let placeholder = Segment::parse(segment).placeholder?;
-            Some((placeholder.name.to_owned(), placeholder.field?.to_owned()))
-        })
-        .collect()
+pub(super) fn placeholders(uri: &str) -> impl Iterator<Item = Placeholder<'_>> {
+    uri.split('/').filter_map(|segment| Segment::parse(segment).placeholder)
 }
 
 impl fmt::Display for Placeholder<'_> {

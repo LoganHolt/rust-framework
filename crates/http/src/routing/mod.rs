@@ -40,6 +40,7 @@ pub use self::model::{Bound, RouteModel};
 pub use self::params::Params;
 #[doc(hidden)]
 pub use self::params::parse as parse_params;
+pub use self::pattern::Placeholder;
 #[doc(hidden)]
 pub use self::resource::{__AddAction, __Missing, __Probe, __SkipAction};
 pub use self::resource::{Action, Actions, Resource, ResourceRoutes};
@@ -47,7 +48,8 @@ pub(crate) use self::router::Target;
 pub use self::router::{Route, RouteGroup, Router};
 #[doc(hidden)]
 pub use self::table::Group;
-pub use self::table::{CurrentRoute, RouteInfo, RouteTable};
+pub use self::table::{CurrentRoute, RouteInfo, RouteInfoInternals, RouteTable};
+pub use crate::http::{SecurityRequirement, SecurityScheme};
 
 /// Register a module of handlers as a resource, such as `resource!(photos)`.
 ///

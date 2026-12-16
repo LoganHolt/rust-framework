@@ -429,6 +429,7 @@ struct EmailTokens {
     users: Arc<Users>,
 }
 
+#[laravel::security(bearer)]
 impl RequestGuard for EmailTokens {
     type User = User;
 
@@ -2792,6 +2793,7 @@ struct HeaderEmailTokens {
     calls: Arc<AtomicUsize>,
 }
 
+#[laravel::security(api_key, header = "X-Api-Email", name = "email")]
 impl RequestGuard for HeaderEmailTokens {
     type User = User;
 

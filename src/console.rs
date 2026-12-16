@@ -59,6 +59,17 @@
 //!
 //! With `--json`, an empty listing, such as `route:list --json`, writes `[]` to stdout. Without
 //! `--json`, an empty listing writes a message to stderr and nothing to stdout.
+//!
+//! # API documentation
+//!
+//! `cargo run -- api:export --output docs/openapi.json` writes the application's
+//! [OpenAPI document](crate::api::document) as JSON. Laravel resolves relative paths against
+//! the application's base path and creates missing directories.
+//!
+//! With `APP_ENV=local`, `cargo run -- api:docs` serves the same document and Scalar on
+//! `127.0.0.1`. It prints the URL and opens it in your browser in an interactive terminal.
+//! Pass `--port 8080` to choose a port or `-n` to skip opening the browser. Ctrl+C stops the
+//! explorer. Neither command adds routes to the application.
 
 #[doc(hidden)]
 pub use laravel_console::console::__Registration;

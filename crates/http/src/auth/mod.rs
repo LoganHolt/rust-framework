@@ -524,6 +524,10 @@ pub trait RequestGuard: Send + Sync + 'static {
     /// The users this guard authenticates.
     type User: Authenticatable;
 
+    /// How clients send credentials, from `#[laravel::security]`.
+    #[doc(hidden)]
+    const __SECURITY: Option<__private::SecurityScheme> = None;
+
     /// The user the request authenticates as, or `None` when it doesn't authenticate anyone.
     ///
     /// Add verified credentials such as token scopes to [`Request::extensions_mut`] only when
@@ -902,6 +906,7 @@ impl<P: UserProvider> Provider<P::User> for P {
 pub mod __private {
     use super::RememberToken;
     use crate::hash::PasswordHash;
+    pub use crate::http::SecurityScheme;
 
     /// What `#[derive(Authenticatable)]` knows about a user's fields beyond the trait, which
     /// [`model::Users`](crate::model::Users) needs to find and update the user.
