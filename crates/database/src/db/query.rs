@@ -283,7 +283,6 @@ struct ReadyQuery<'c> {
     params: std::result::Result<Vec<Value<'static>>, String>,
     force_write: bool,
     bindings: Vec<Binding>,
-    replay: bool,
     location: &'static Location<'static>,
 }
 
@@ -299,6 +298,9 @@ enum QueryState<'c> {
 /// [`select`](Self::select), go to a read replica when the connection has one, unless a transaction,
 /// a sticky write, or [`use_write_connection`](Self::use_write_connection) sends them to the writer.
 /// Writes, such as [`insert`](Self::insert), and every `_returning` method use the writer.
+///
+/// If the connection drops, Laravel retries the query once on a new connection, except for
+/// cursors and queries in a transaction. A write can run twice if the server lost the reply.
 #[must_use = "a query does nothing until it is executed"]
 pub struct Query<'c>(QueryState<'c>);
 
@@ -312,7 +314,6 @@ impl fmt::Debug for Query<'_> {
                 .field("sql", &ready.sql.as_str())
                 .field("bindings", &ready.bindings)
                 .field("force_write", &ready.force_write)
-                .field("replay", &ready.replay)
                 .finish_non_exhaustive(),
             QueryState::Failed(error) => f.debug_tuple("Query::Failed").field(error).finish(),
         }
@@ -328,7 +329,6 @@ impl<'c> Query<'c> {
             params: Ok(Vec::new()),
             force_write: false,
             bindings: Vec::new(),
-            replay: false,
             location: Location::caller(),
         })))
     }
@@ -415,17 +415,6 @@ impl<'c> Query<'c> {
                 connection: None,
             },
         }
-    }
-
-    /// Run the query once more, on a new connection, when the connection is lost while it runs.
-    ///
-    /// Use it only for a query that's safe to run twice, because the server may have run the first
-    /// attempt before the connection broke. Queries in a transaction and cursors never run twice.
-    pub fn retry_on_lost_connection(mut self) -> Self {
-        if let QueryState::Ready(ready) = &mut self.0 {
-            ready.replay = true;
-        }
-        self
     }
 
     /// Run this query on the writer, such as a `SELECT ... FOR UPDATE`. Writes and queries in a
@@ -1024,9 +1013,6 @@ async fn run_query(mut ready: ReadyQuery<'_>, op: QueryOp) -> Result<QueryOutput
     let result = match (result, pooled) {
         (Err(error), Some(connection)) if super::is_lost_connection(&error) => {
             connection.disconnect();
-            if !ready.replay {
-                return Err(error);
-            }
             let (mut session, _) = Source::Connection(connection)
                 .acquire(read, ready.force_write)
                 .await
