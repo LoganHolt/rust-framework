@@ -1012,6 +1012,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             ::laravel::model::__RouteBinding {
                 parameter: #parameter,
                 model: ::core::stringify!(#name),
+                connection: <#name as ::laravel::model::Model>::META.connection,
                 matches_extractor: ::laravel::model::__matches_extractor::<#name>,
             }
         }

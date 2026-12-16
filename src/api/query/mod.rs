@@ -46,7 +46,7 @@ pub trait Resource: From<Self::Model> + 'static {
 pub struct Include<R: Resource> {
     pub name: &'static str,
     pub load: Load<R::Model>,
-    pub over_limit: fn(&R::Model) -> bool,
+    pub exceeded_limit: fn(&R::Model) -> Option<u32>,
 }
 
 type Load<M> = fn(Builder<M>, Option<Condition>) -> Builder<M>;
@@ -227,8 +227,11 @@ impl<R: Resource> ResourceQuery<R> {
 
     fn check_limits(&self, models: &[R::Model]) -> crate::Result<()> {
         for relation in &self.includes {
-            if models.iter().any(relation.over_limit) {
-                let message = format!("The `{}` relationship exceeds its per-record limit.", relation.name);
+            if let Some(limit) = models.iter().find_map(relation.exceeded_limit) {
+                let message = format!(
+                    "The `{}` relationship exceeds its per-record limit of {limit}.",
+                    relation.name
+                );
                 return Err(crate::abort_with(400, message));
             }
         }

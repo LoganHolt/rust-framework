@@ -264,7 +264,9 @@ macro_rules! scalar {
 scalar!({"type": "null"} => ());
 scalar!({"type": "boolean"} => bool);
 scalar!({"type": "integer"} => i8, i16, i32, i64, i128, isize);
-scalar!({"type": "integer", "minimum": 0} => u8, u16, u32, u64, u128, usize);
+scalar!({"type": "integer", "minimum": 0} => u8, u16, u32, u128);
+scalar!({"type": "integer", "minimum": 0, "maximum": u64::MAX} => u64);
+scalar!({"type": "integer", "minimum": 0, "maximum": usize::MAX} => usize);
 scalar!({"type": "number"} => f32, f64);
 scalar!({"type": "string", "minLength": 1, "maxLength": 1} => char);
 scalar!({"type": "string"} => String, str, IpAddr, crate::str::Ulid, jiff::civil::Time, jiff::civil::DateTime, jiff::ZonedDateTime);

@@ -144,7 +144,7 @@ pub async fn store(
 }
 ```
 
-If the name is missing or longer than 80 characters, Laravel returns a `422` response with the validation errors. The same rules tell clients that `name` is required and how long it may be. If you raise the limit, change the rule and export the document again.
+If the client sends malformed JSON, Laravel returns a `400` response. If the JSON is valid but the name is missing, empty, or longer than 80 characters, Laravel returns a `422` response with the validation errors. The same rules tell clients that `name` is required and how long it may be. If you raise the limit, change the rule and export the document again.
 
 <a name="authenticating-requests"></a>
 ## Authenticating requests
@@ -264,29 +264,48 @@ When a client requests `/api/projects?include=invoices`, Laravel eager loads the
 
 A project with no invoices has an empty `invoices` array. If the client doesn't request invoices, Laravel omits the field altogether, even if you loaded the invoices for some other reason. For a single related record, use its resource type instead of a `Vec`. If the relationship is nullable, use `Option<OwnerResource>` so a requested but missing owner appears as `null`.
 
-Clients may request several direct relationships by separating their names with commas, as in `?include=owner,invoices` when both fields allow it. To keep responses small, Laravel allows up to 100 records per project in an included collection. Set a smaller limit with `#[include(limit = 10)]`. If any project exceeds the limit, Laravel returns a `400` response rather than sending a partial list. For a long invoice history, give invoices their own paginated route.
+Clients may request several direct relationships by separating their names with commas, as in `?include=owner,invoices` when both fields allow it. List each relationship only once.
+
+By default, Laravel allows up to 100 invoices per project. You may set a smaller limit with `#[include(limit = 10)]`. If any project on the page exceeds the limit, Laravel returns a `400` response for the whole page rather than sending a partial list. For a long invoice history, give invoices their own paginated route.
 
 <a name="authorizing-an-include"></a>
 ### Authorizing an include
 
-If only some team members may view invoices, check the include before you apply the query. For example, your `BillingPolicy::view` ability might check that the user manages billing for their team. Add this check at the start of `index`:
+Suppose everyone on the team may list projects, but only the people who manage billing may view invoices. Even then, they should only see invoices you've issued. Check the user's permission when the client asks for invoices, then use `constrain` to leave drafts out of the response:
 
 ```rust
-if query.includes(ProjectResource::invoices) {
-    user.authorize(BillingPolicy::view, ()).await?;
+use laravel::pagination::Paginator;
+
+use crate::policies::BillingPolicy;
+
+/// List projects
+#[laravel::endpoint(response(403, "You can't view invoices for this team."))]
+pub async fn index(
+    Authenticated(user): Authenticated<User>,
+    query: ApiQuery<ProjectResource>,
+) -> laravel::Result<Json<Paginator<ProjectResource>>> {
+    if query.includes(ProjectResource::invoices) {
+        user.authorize(BillingPolicy::view, ()).await?;
+    }
+
+    let query = query.constrain(
+        ProjectResource::invoices,
+        Invoice::issued_at.is_not_null(),
+    );
+
+    let projects = Project::query()
+        .filter(Project::team_id.eq(user.team_id))
+        .apply(query)
+        .paginate(25)
+        .await?;
+
+    Ok(Json(projects))
 }
 ```
 
-The user can still list projects. If they ask for invoices without permission, Laravel returns a `403` response. The `#[include]` attribute doesn't check permissions. If another endpoint accepts the same `ApiQuery`, apply the policy there too, or use a resource without the `invoices` field.
+The `filter` limits the projects to the user's team. The constraint applies only to the invoices Laravel loads for those projects. A project with only draft invoices still appears in the list, and its `invoices` array is empty when requested.
 
-Sometimes a customer may see invoices but shouldn't see drafts. To limit which invoices Laravel loads, constrain the relationship before calling `apply`. This leaves projects with no issued invoices in the list:
-
-```rust
-let query = query.constrain(
-    ProjectResource::invoices,
-    Invoice::issued_at.is_not_null(),
-);
-```
+The `#[include]` attribute doesn't check permissions. If another endpoint accepts the same `ApiQuery`, apply the policy there too, or use a resource without the `invoices` field.
 
 <a name="documenting-your-api"></a>
 ## Documenting your API
@@ -330,6 +349,8 @@ pub enum Status {
 ```
 
 An input and a response may have different shapes even when they share a Rust type. For example, a field with a default may be omitted from the request but always appear in a response. Laravel describes each direction separately. Rules that depend on the current user or a database lookup still run when a request arrives. Explain those requirements in the field's doc comment.
+
+When an input expects an integer, send a JSON number without a decimal point, such as `3`. JSON Schema considers `3.0` an integer too, but Laravel rejects it when validating an integer field.
 
 <a name="exporting-an-openapi-document"></a>
 ### Exporting an OpenAPI document

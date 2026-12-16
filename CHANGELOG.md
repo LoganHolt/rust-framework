@@ -8,6 +8,10 @@ Define [API resources](docs/api.md) with `#[laravel::resource]` to choose which 
 
 Add `#[laravel::endpoint]` to a handler to include its routes in an OpenAPI 3.1 document. Laravel describes request guards, validated inputs, and typed responses. Preview the reference locally with `api:docs` or run `api:export` to publish it with your own guides.
 
+### Unsigned route keys
+
+On PostgreSQL and SQLite, route model binding now returns `404` instead of `500` when an unsigned ID exceeds the database's signed 64-bit range.
+
 ### Lost database connections
 
 Before reusing a database connection, Laravel now pings it if it has been idle for more than one second instead of one minute. Laravel sends no pings while the pool is idle.

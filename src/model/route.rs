@@ -5,11 +5,12 @@ use std::any::{Any, TypeId};
 
 use axum::http::request::Parts;
 use futures_util::future::BoxFuture;
+use laravel_database::db::{ConditionInternals, Test};
 
 use super::__query;
 use super::{AnyRelation, Column, Model};
 use crate::Result;
-use crate::db::{Builder, Condition, IntoExpr, col};
+use crate::db::{self, Builder, Condition, Driver, IntoExpr, Value, col};
 use crate::routing::{__Parameter, Bound, RouteModel};
 use crate::str::Str;
 
@@ -70,10 +71,29 @@ pub enum __Side {
 pub struct __RouteBinding {
     pub parameter: &'static str,
     pub model: &'static str,
+    pub connection: Option<&'static str>,
     pub matches_extractor: fn(TypeId) -> bool,
 }
 
 inventory::collect!(__RouteBinding);
+
+pub(crate) fn unsigned_max(connection: Option<&str>) -> Result<u64> {
+    let connection = connection.map_or_else(db::default_connection, db::connection)?;
+    Ok(match connection.driver() {
+        Driver::MySql | Driver::MariaDb => u64::MAX,
+        Driver::Postgres | Driver::Sqlite => i64::MAX as u64,
+    })
+}
+
+pub(crate) fn fits_column<M: Model>(condition: &Condition) -> Result<bool> {
+    if let Some(Test::Compare(_, Value::UnsignedInteger(Some(value)))) =
+        condition.column_test().map(|column| column.test)
+        && *value > i64::MAX as u64
+    {
+        return Ok(*value <= unsigned_max(M::META.connection)?);
+    }
+    Ok(true)
+}
 
 /// Whether a handler's extractor `TypeId` binds `M` directly or through a standard wrapper.
 #[doc(hidden)]
@@ -105,6 +125,9 @@ pub async fn __find_in_route<M: Model>(
     parents: &[__Parameter],
 ) -> Result<Option<M>> {
     let condition = condition?;
+    if !fits_column::<M>(&condition)? {
+        return Ok(None);
+    }
     let query = match parents.split_last() {
         Some((parent, grandparents)) => match scope(TypeId::of::<M>(), param, parent)? {
             Some(scope) => *(scope.query)(parent, grandparents)

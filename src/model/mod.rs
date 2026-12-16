@@ -638,6 +638,7 @@ pub use self::route::{
     __RouteBinding, __RouteScope, __Side, __bind, __find_by_route_key, __find_in_route, __matches_extractor,
     __route_field, __scope_owned, __scope_through,
 };
+pub(crate) use self::route::{fits_column, unsigned_max};
 pub use self::users::Users;
 #[doc(hidden)]
 pub use crate::queue::models::__RowIsGone;

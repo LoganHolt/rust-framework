@@ -114,8 +114,10 @@ async fn a_registered_endpoint_describes_the_request_and_response_it_serves() {
         .pointer(body["schema"]["$ref"].as_str().unwrap().trim_start_matches('#'))
         .unwrap();
     assert_eq!(input["required"], json!(["name"]));
+    assert_eq!(input["properties"]["name"]["minLength"], 1);
     assert_eq!(input["properties"]["name"]["maxLength"], 5);
     assert_eq!(store["responses"]["403"]["description"], "Cannot create projects");
+    assert!(store["responses"].get("400").is_some());
     assert!(store["responses"].get("401").is_some());
     assert!(store["responses"].get("422").is_some());
     assert_eq!(
@@ -134,10 +136,17 @@ async fn a_registered_endpoint_describes_the_request_and_response_it_serves() {
         .assert_created()
         .assert_exact_json(json!({"owner": 42, "name":"Atlas"}));
     post()
-        .json(json!({"name":"Atlas!"}))
+        .header("content-type", "application/json")
+        .body("{")
         .await
-        .assert_unprocessable()
-        .assert_json_count_at("errors.name", 1);
+        .assert_bad_request();
+    for name in ["", "Atlas!"] {
+        post()
+            .json(json!({"name": name}))
+            .await
+            .assert_unprocessable()
+            .assert_json_count_at("errors.name", 1);
+    }
 }
 
 #[tokio::test]

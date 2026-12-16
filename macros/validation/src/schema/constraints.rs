@@ -96,6 +96,13 @@ impl Constraints {
     pub(super) fn tokens(&self, ty: &Type) -> TokenStream {
         let collection = collection_item(ty);
         let mut tokens = TokenStream::new();
+        if self.non_null {
+            tokens.extend(quote! {
+                if __schema["type"] == "string" {
+                    __schema["minLength"] = __api::json!(1);
+                }
+            });
+        }
         for (key, value) in &self.keywords {
             let key = match (*key, collection) {
                 ("minItems", Some((true, _))) => "minProperties",

@@ -10,12 +10,12 @@ impl<S: Send + Sync, R: Resource> FromRequestParts<S> for ApiQuery<R> {
     type Rejection = crate::Error;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> crate::Result<Self> {
-        Self::parse(parts.uri.query().unwrap_or_default()).ok_or_else(|| crate::abort(400))
+        Self::parse(parts.uri.query().unwrap_or_default())
     }
 }
 
 impl<R: Resource> ApiQuery<R> {
-    fn parse(raw: &str) -> Option<Self> {
+    fn parse(raw: &str) -> crate::Result<Self> {
         let mut query = Self {
             filters: Vec::new(),
             sort: None,
@@ -24,28 +24,32 @@ impl<R: Resource> ApiQuery<R> {
         let mut seen = BTreeSet::new();
 
         for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
-            let (key, value) = pair.split_once('=')?;
-            let key = decode(key)?;
-            let value = decode(value)?;
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = decode(key).ok_or_else(|| crate::abort_with(400, "Invalid query parameter name."))?;
+            let invalid = || crate::abort_with(400, format!("Invalid query parameter `{key}`."));
+            let value = decode(value).ok_or_else(invalid)?;
             if value.is_empty() || !seen.insert(key.clone()) {
-                return None;
+                return Err(invalid());
             }
 
             match key.as_str() {
                 "page" => {
-                    if !value.bytes().all(|byte| byte.is_ascii_digit()) || value.parse::<u32>().ok()? == 0 {
-                        return None;
+                    if !value.bytes().all(|byte| byte.is_ascii_digit()) || value.parse::<u32>().unwrap_or(0) == 0 {
+                        return Err(invalid());
                     }
                 }
                 "sort" => {
                     let name = value.strip_prefix('-');
-                    query.sort = Some(R::__sort(name.unwrap_or(&value), name.is_some())?);
+                    query.sort = Some(R::__sort(name.unwrap_or(&value), name.is_some()).ok_or_else(invalid)?);
                 }
                 "include" => {
                     for name in value.split(',') {
-                        let &relation = R::__RELATIONS.iter().find(|relation| relation.name == name)?;
+                        let &relation = R::__RELATIONS
+                            .iter()
+                            .find(|relation| relation.name == name)
+                            .ok_or_else(invalid)?;
                         if query.includes(relation) {
-                            return None;
+                            return Err(invalid());
                         }
                         query.includes.push(Requested {
                             relation,
@@ -54,13 +58,20 @@ impl<R: Resource> ApiQuery<R> {
                     }
                 }
                 key => {
-                    let field = key.strip_prefix("filter[")?.strip_suffix(']')?;
-                    query.filters.push(R::__filter(field, value.into())?);
+                    let field = key
+                        .strip_prefix("filter[")
+                        .and_then(|s| s.strip_suffix(']'))
+                        .ok_or_else(invalid)?;
+                    let filter = R::__filter(field, value.into()).ok_or_else(invalid)?;
+                    if !crate::model::fits_column::<R::Model>(&filter)? {
+                        return Err(invalid());
+                    }
+                    query.filters.push(filter);
                 }
             }
         }
 
-        Some(query)
+        Ok(query)
     }
 }
 

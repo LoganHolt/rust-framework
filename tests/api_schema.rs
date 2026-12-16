@@ -64,7 +64,7 @@ fn requests_publish_static_rules_without_calling_application_code() -> laravel::
     assert_eq!(
         schemas.resolve(&fields["contacts"]["items"])?,
         &json!({
-            "type": "object", "properties": {"email": {"type": "string", "format": "email"}}, "required": ["email"]
+            "type": "object", "properties": {"email": {"type": "string", "format": "email", "minLength": 1}}, "required": ["email"]
         })
     );
     Ok(())
@@ -191,7 +191,7 @@ fn tuples_preserve_parameter_order_and_recursive_types_share_one_definition() ->
     assert_eq!(
         schemas.resolve(&parameters)?,
         &json!({
-            "type":"array", "minItems":2, "maxItems":2, "prefixItems":[{"type":"integer", "minimum":0}, {"type":"string"}]
+            "type":"array", "minItems":2, "maxItems":2, "prefixItems":[{"type":"integer", "minimum":0, "maximum":u64::MAX}, {"type":"string"}]
         })
     );
     let folder = schemas.output::<Folder>()?;

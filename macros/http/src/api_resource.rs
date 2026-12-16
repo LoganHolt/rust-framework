@@ -173,7 +173,8 @@ impl Projection {
         let ty = &field.ty;
         let collection = type_argument(ty, "Vec");
         let limit = include_limit(attr, collection.is_some())?;
-        let (rows, over_limit, project) = if let Some(inner) = collection {
+        let (rows, exceeded_limit, project) = if let Some(inner) = collection {
+            field.attrs.push(parse_quote!(#[__laravel_include(#limit)]));
             let project = quote! {
                 model.#ident.iter().map(|row| {
                     let related: &<#inner as ::laravel::api::Resource>::Model = row;
@@ -182,16 +183,17 @@ impl Projection {
             };
             (
                 u64::from(limit) + 1,
-                quote!(|parent| parent.#ident.len() > #limit as usize),
+                quote!(|parent| (parent.#ident.len() > #limit as usize).then_some(#limit)),
                 project,
             )
         } else {
+            field.attrs.push(parse_quote!(#[__laravel_include]));
             let project = if let Some(inner) = option_inner(ty) {
                 quote!(model.#ident.as_ref().map(|row| <#inner>::from(row.clone())))
             } else {
                 quote!(<#ty>::from((*model.#ident).clone()))
             };
-            (1, quote!(|_| false), project)
+            (1, quote!(|_| ::core::option::Option::None), project)
         };
 
         let vis = &field.vis;
@@ -201,12 +203,11 @@ impl Projection {
                 #vis const #ident: &'static ::laravel::api::query::Include<Self> = &::laravel::api::query::Include {
                     name: #name,
                     load: |base, condition| ::laravel::api::query::__with_bounded(base, #model::#ident, condition, #rows),
-                    over_limit: #over_limit,
+                    exceeded_limit: #exceeded_limit,
                 };
             }));
         self.fields.push(quote!(#ident: requested(#name).then(|| #project)));
         field.ty = parse_quote!(::core::option::Option<#ty>);
-        field.attrs.push(parse_quote!(#[__laravel_include]));
         field
             .attrs
             .push(parse_quote!(#[serde(skip_serializing_if = "::core::option::Option::is_none")]));

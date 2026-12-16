@@ -49,6 +49,7 @@ impl<T: ApiSchema> Argument for Json<T> {
             "required": true,
             "content": {"application/json": {"schema": op.schemas.input::<T>()?}},
         }));
+        op.status(400, "Invalid JSON body");
         op.responses.insert("422".into(), json!({
             "description": "Validation failed",
             "content": {"application/json": {"schema": {
@@ -117,11 +118,25 @@ impl<T: RouteModel<Key: ApiSchema>> Argument for Bound<T> {
                 Some(_) => json!({"type": "string"}),
                 None => op.schemas.input::<T::Key>()?,
             };
+            #[cfg(feature = "database")]
+            let schema = column_schema::<T>(schema)?;
             op.path.insert(parameter.name.to_owned(), schema);
         }
         op.status(404, "Not found");
         Ok(())
     }
+}
+
+#[cfg(feature = "database")]
+fn column_schema<T: 'static>(mut schema: serde_json::Value) -> Result<serde_json::Value> {
+    if schema["maximum"].as_u64() == Some(u64::MAX)
+        && let Some(binding) = inventory::iter::<crate::model::__RouteBinding>
+            .into_iter()
+            .find(|binding| (binding.matches_extractor)(std::any::TypeId::of::<T>()))
+    {
+        schema["maximum"] = json!(crate::model::unsigned_max(binding.connection)?);
+    }
+    Ok(schema)
 }
 
 #[cfg(feature = "database")]
@@ -136,7 +151,11 @@ impl<T: super::Resource + ApiSchema> Argument for super::ApiQuery<T> {
                 let property = op.schemas.resolve(&schema)?["properties"]
                     .get(field)
                     .ok_or_else(|| Error::msg(format!("no public schema for filter `{field}`")))?;
-                op.parameter(&format!("filter[{field}]"), false, property.clone())?;
+                op.parameter(
+                    &format!("filter[{field}]"),
+                    false,
+                    column_schema::<T::Model>(property.clone())?,
+                )?;
             }
         }
         if !T::SORTS.is_empty() {
@@ -150,7 +169,10 @@ impl<T: super::Resource + ApiSchema> Argument for super::ApiQuery<T> {
             op.parameter(
                 "include",
                 false,
-                json!({"type":"array", "items":{"type":"string", "enum":T::INCLUDES}}),
+                json!({
+                    "type": "array", "minItems": 1, "uniqueItems": true,
+                    "items": {"type": "string", "enum": T::INCLUDES},
+                }),
             )?;
             op.query["include"]["explode"] = json!(false);
         }

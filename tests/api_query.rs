@@ -18,7 +18,7 @@ pub enum Status {
 
 #[model]
 pub struct Project {
-    pub id: i64,
+    pub id: u64,
     pub team_id: i64,
     pub owner_id: Option<i64>,
     pub display_name: String,
@@ -39,7 +39,7 @@ pub struct Owner {
 #[model]
 pub struct Invoice {
     pub id: i64,
-    pub project_id: i64,
+    pub project_id: u64,
     pub team_id: i64,
     pub sent: bool,
     pub paid: bool,
@@ -61,14 +61,14 @@ struct InvoiceResource {
 
 #[laravel::resource(model = Project)]
 struct ProjectSummary {
-    id: i64,
+    id: u64,
 }
 
 #[laravel::resource(model = Project)]
 #[serde(rename_all = "camelCase")]
 struct ProjectResource {
     #[filterable]
-    id: i64,
+    id: u64,
     #[sortable]
     #[filterable]
     display_name: String,
@@ -153,6 +153,40 @@ async fn seed() -> laravel::Result<()> {
 on_each_database! {
     scoped_pages_load_only_requested_fields_and_keep_filters_in_links => "api_projects",
     collections_are_bounded_per_parent_and_never_truncated => "api_collections",
+    filters_and_route_keys_respect_the_database_integer_range => "api_keys",
+}
+
+async fn filters_and_route_keys_respect_the_database_integer_range(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        seed().await?;
+        let unsigned = matches!(
+            db::default_connection()?.driver(),
+            db::Driver::MySql | db::Driver::MariaDb
+        );
+        let maximum = if unsigned { u64::MAX } else { i64::MAX as u64 };
+        let spec = document()?;
+        let filters = spec["paths"]["/projects"]["get"]["parameters"].as_array().unwrap();
+        let id = filters.iter().find(|p| p["name"] == "filter[id]").unwrap();
+        assert_eq!(id["schema"]["maximum"], maximum);
+        assert_eq!(
+            spec["paths"]["/projects/{project}"]["get"]["parameters"][0]["schema"]["maximum"],
+            maximum
+        );
+
+        app.get(format!("/projects?filter[id]={maximum}"))
+            .await
+            .assert_ok()
+            .assert_json_path("total", 0);
+        let too_large = u128::from(maximum) + 1;
+        app.get(format!("/projects?filter[id]={too_large}"))
+            .header("accept", "application/json")
+            .await
+            .assert_bad_request()
+            .assert_json_path("message", "Invalid query parameter `filter[id]`.");
+        app.get(format!("/projects/{too_large}")).await.assert_not_found();
+        Ok(())
+    })
+    .await
 }
 
 async fn scoped_pages_load_only_requested_fields_and_keep_filters_in_links(app: Application) -> laravel::Result<()> {
@@ -204,7 +238,11 @@ async fn collections_are_bounded_per_parent_and_never_truncated(app: Application
         db::query!("INSERT INTO invoices VALUES (10, 2, 1, true, false)")
             .statement()
             .await?;
-        app.get("/projects?include=bills").await.assert_bad_request();
+        app.get("/projects?include=bills")
+            .header("accept", "application/json")
+            .await
+            .assert_bad_request()
+            .assert_json_path("message", "The `bills` relationship exceeds its per-record limit of 2.");
         app.get("/projects?include=bills&page=2").await.assert_ok();
         app.get("/projects").await.assert_ok();
 
@@ -315,6 +353,8 @@ async fn the_reference_uses_the_public_names_for_queries_and_paginated_results()
         json!(["owner", "bills"])
     );
     assert_eq!(parameter("include")["explode"], false);
+    assert_eq!(parameter("include")["schema"]["minItems"], 1);
+    assert_eq!(parameter("include")["schema"]["uniqueItems"], true);
     assert_eq!(parameter("page")["schema"]["default"], 1);
 
     let page = &list["responses"]["200"]["content"]["application/json"]["schema"];
@@ -326,6 +366,7 @@ async fn the_reference_uses_the_public_names_for_queries_and_paginated_results()
     assert_eq!(schema["required"], json!(["id", "displayName", "status"]));
     assert_eq!(schema["properties"]["owner"]["anyOf"][1], json!({"type": "null"}));
     assert_eq!(schema["properties"]["bills"]["type"], "array");
+    assert_eq!(schema["properties"]["bills"]["maxItems"], 2);
     let invoice = resolve(&schema["properties"]["bills"]["items"]);
     assert!(invoice["properties"].get("project").is_none());
 

@@ -123,13 +123,22 @@ impl Direction {
             if mandatory {
                 required.push(key.clone());
             }
+            let include = field.attrs.iter().find(|a| a.path().is_ident("__laravel_include"));
+            let limit = match include {
+                Some(attr) if matches!(attr.meta, Meta::List(_)) => {
+                    let count = attr.parse_args::<syn::LitInt>()?;
+                    Some(quote!(__schema["maxItems"] = __api::json!(#count);))
+                }
+                _ => None,
+            };
             let docs = description(&field.attrs);
             let property = quote!({
                 let mut __schema = #schema;
+                #limit
                 #docs
                 __object["properties"][#key] = __schema;
             });
-            properties.push(if field.attrs.iter().any(|a| a.path().is_ident("__laravel_include")) {
+            properties.push(if include.is_some() {
                 quote!(if __expanded #property)
             } else {
                 property
