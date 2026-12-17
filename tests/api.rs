@@ -187,18 +187,29 @@ async fn optional_paths_and_credentials_describe_each_client_choice() {
         Json(json!({})).into_response()
     }
 
+    #[laravel::endpoint(response(200, laravel::pagination::SimplePaginator<u32>, "Simple paged visits"))]
+    async fn simple_visits() -> laravel::http::Response {
+        Json(json!({})).into_response()
+    }
+
     let app = application(|route| {
         route
             .get("/visits/{month?}", visits)
             .middleware(Authenticate::via::<Tokens>().or_session().optional());
         route.get("/visits-paged", paged_visits);
+        route.get("/visits-simple", simple_visits);
     });
     let spec = app.scope(async || document()).await.unwrap();
     let monthly = &spec["paths"]["/v2/visits/{month}"]["get"];
     let all = &spec["paths"]["/v2/visits"]["get"];
     let paged = &spec["paths"]["/v2/visits-paged"]["get"];
+    let simple = &spec["paths"]["/v2/visits-simple"]["get"];
     assert_eq!(paged["parameters"][0]["name"], "page");
     assert_eq!(paged["parameters"][0]["schema"]["default"], 1);
+    assert_eq!(simple["parameters"][0]["name"], "page");
+    let simple_props = &simple["responses"]["200"]["content"]["application/json"]["schema"]["properties"];
+    assert!(simple_props.get("current_page_url").is_some());
+    assert!(simple_props.get("total").is_none());
     assert_eq!(monthly["parameters"][0]["required"], true);
     assert!(all.get("parameters").is_none());
     assert_ne!(monthly["operationId"], all["operationId"]);
@@ -234,4 +245,68 @@ async fn an_ambiguous_client_method_or_opaque_response_fails_export() {
     });
     let error = app.scope(async || document()).await.unwrap_err();
     assert!(error.to_string().contains("/opaque"), "{error}");
+}
+
+#[tokio::test]
+async fn invalid_examples_fail_export() {
+    #[laravel::input]
+    #[validate(anyone)]
+    struct UpdateProject {
+        title: laravel::validation::Sometimes<String>,
+    }
+
+    #[laravel::endpoint(example = json!({}))]
+    async fn missing_required(_body: Valid<projects::NewProject>) -> NoContent {
+        NoContent
+    }
+
+    #[laravel::endpoint(example = json!({"name": 42}))]
+    async fn wrong_type(_body: Json<projects::NewProject>) -> NoContent {
+        NoContent
+    }
+
+    #[laravel::endpoint(example = json!({"name": "Atlas"}))]
+    async fn renamed_optional_field(_body: Valid<UpdateProject>) -> NoContent {
+        NoContent
+    }
+
+    #[laravel::endpoint(example = json!({"title": "Atlas"}))]
+    async fn valid_patch(_body: Valid<UpdateProject>) -> NoContent {
+        NoContent
+    }
+
+    let missing = application(|route| {
+        route.post("/missing", missing_required);
+    })
+    .scope(async || document())
+    .await
+    .unwrap_err();
+    assert!(missing.to_string().contains("missing field"), "{missing}");
+
+    let wrong = application(|route| {
+        route.post("/wrong", wrong_type);
+    })
+    .scope(async || document())
+    .await
+    .unwrap_err();
+    assert!(wrong.to_string().contains("invalid type"), "{wrong}");
+
+    let unknown = application(|route| {
+        route.patch("/unknown", renamed_optional_field);
+    })
+    .scope(async || document())
+    .await
+    .unwrap_err();
+    assert!(unknown.to_string().contains("unknown field `name`"), "{unknown}");
+
+    let spec = application(|route| {
+        route.patch("/valid", valid_patch);
+    })
+    .scope(async || document())
+    .await
+    .unwrap();
+    assert_eq!(
+        spec["paths"]["/v2/valid"]["patch"]["requestBody"]["content"]["application/json"]["example"],
+        json!({"title": "Atlas"})
+    );
 }

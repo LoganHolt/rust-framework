@@ -73,6 +73,7 @@ pub struct __RouteBinding {
     pub model: &'static str,
     pub connection: Option<&'static str>,
     pub matches_extractor: fn(TypeId) -> bool,
+    pub field_schema: fn(&str, &mut crate::api::Schemas) -> Option<Result<serde_json::Value>>,
 }
 
 inventory::collect!(__RouteBinding);

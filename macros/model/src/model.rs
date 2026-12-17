@@ -502,6 +502,14 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
                 #field => (&#route_field::Field(Self::#ident)).param(#field, self),
             }
         });
+    let field_schemas = columns.iter().zip(&field_names).map(|(Column { ty, .. }, field)| {
+        quote_spanned! {ty.span()=>
+            #field => ::core::option::Option::Some(
+                (&::laravel::api::__private::Field::<#ty>::NEW)
+                    .describe(__laravel_schemas, ::laravel::api::Contract::Input)
+            ),
+        }
+    });
     let constants = columns.iter().map(|Column { ident, ty, name, .. }| {
         let lint = ident.unraw().to_string().chars().any(char::is_lowercase).then(
             || quote!(#[expect(non_upper_case_globals, reason = "a column's constant is named after its field")]),
@@ -1014,6 +1022,14 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
                 model: ::core::stringify!(#name),
                 connection: <#name as ::laravel::model::Model>::META.connection,
                 matches_extractor: ::laravel::model::__matches_extractor::<#name>,
+                field_schema: |__laravel_field, __laravel_schemas| {
+                    use ::laravel::api::__private::UnknownField as _;
+
+                    match __laravel_field {
+                        #(#field_schemas)*
+                        _ => ::core::option::Option::None,
+                    }
+                },
             }
         }
 

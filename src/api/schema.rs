@@ -42,7 +42,7 @@ pub enum Contract {
 )]
 pub trait ApiSchema {
     #[doc(hidden)]
-    const PAGINATED: bool = false;
+    const __PAGE_PARAM: Option<&'static str> = None;
 
     /// Returns an inline schema or a reference to a definition in `schemas`.
     ///

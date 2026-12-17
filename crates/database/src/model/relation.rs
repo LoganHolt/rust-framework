@@ -1041,6 +1041,12 @@ pub fn __load<M: Model>(models: &mut [M], relations: impl IntoEager<M>) -> BoxFu
     load_list(models, relations.__with(__query::<M>()), false)
 }
 
+#[doc(hidden)]
+#[track_caller]
+pub fn __load_query<M: Model>(models: &mut [M], query: Builder<M>) -> BoxFuture<'_, Result<()>> {
+    load_list(models, query, false)
+}
+
 /// A list or a nested load can combine models from several connections. Group references
 /// without changing the order of the models in the caller's list.
 pub(super) fn by_connection<'a, 'b, M: Model>(

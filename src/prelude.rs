@@ -30,7 +30,7 @@
 //! adds the test clients' traits.
 
 #[cfg(feature = "database")]
-pub use crate::api::{ApiQuery, ApplyQuery as _};
+pub use crate::api::{ApiIncludes, ApiQuery, ApplyQuery as _};
 pub use crate::auth::{Authenticated, Authorizable};
 pub use crate::container::Inject;
 pub use crate::feature::{HasFeatures, OptionalFeatures as _};

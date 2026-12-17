@@ -149,9 +149,10 @@ pub(crate) use laravel_core::*;
 ///
 /// The first paragraph of the handler's documentation becomes the summary. Use `id` to
 /// pin a client method name, `tag` to group endpoints, `example` for an example request
-/// body, and `response(status, Type, "description")` for a response the return type
-/// doesn't describe. Omit the type to give just a description. Explicit success responses
-/// replace the one inferred from the return type.
+/// body (validated against the request body type and schema during export), and
+/// `response(status, Type, "description")` for a response the return type doesn't
+/// describe. Omit the type to give just a description. Explicit success responses replace
+/// the one inferred from the return type.
 ///
 /// ```
 /// use laravel::http::Json;
@@ -291,8 +292,11 @@ pub use laravel_rust_http_macros::input;
 /// ```
 ///
 /// `#[laravel::resource(model = Project)]` also implements `From<Project>` for the resource.
-/// Each field takes the value of the model field with the same Rust name. `From` omits every
-/// `#[include]` field. Use `laravel::api::ApiQuery` to accept filters, sorting and includes.
+/// Each field takes the value of the model field with the same Rust name, or a computed value
+/// when annotated with `#[from(|project| ...)]` (evaluated before direct fields are moved).
+/// `From` omits every `#[include]` field. Use [`ApiQuery`](api::ApiQuery) to accept filters,
+/// sorting, and includes on a collection query, or [`ApiIncludes`](api::ApiIncludes) to load
+/// requested includes onto a single model.
 pub use laravel_rust_http_macros::api_resource as resource;
 
 /// Declare a struct that a request's query string fills.

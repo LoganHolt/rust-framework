@@ -47,10 +47,10 @@ pub(crate) fn expand(resource: Resource, mut item: ItemStruct) -> syn::Result<To
     for field in &mut fields.named {
         let options = Options::take(field)?;
         let Some(model) = &resource.model else {
-            if options.include.is_some() || options.filterable || options.sortable {
+            if options.include.is_some() || options.filterable || options.sortable || options.from.is_some() {
                 return Err(syn::Error::new_spanned(
                     field,
-                    "query fields require `#[laravel::resource(model = Model)]`",
+                    "model resource fields require `#[laravel::resource(model = Model)]`",
                 ));
             }
             continue;
@@ -83,17 +83,25 @@ struct Options {
     filterable: bool,
     sortable: bool,
     include: Option<Attribute>,
+    from: Option<Expr>,
 }
 
 impl Options {
     fn take(field: &mut Field) -> syn::Result<Self> {
         let mut options = Self::default();
+        let mut from_attr = None;
         for attr in std::mem::take(&mut field.attrs) {
             if attr.path().is_ident("include") {
                 if options.include.is_some() {
                     return Err(syn::Error::new_spanned(attr, "duplicate `#[include]`"));
                 }
                 options.include = Some(attr);
+            } else if attr.path().is_ident("from") {
+                if options.from.is_some() {
+                    return Err(syn::Error::new_spanned(attr, "duplicate `#[from]`"));
+                }
+                options.from = Some(attr.parse_args::<Expr>()?);
+                from_attr = Some(attr);
             } else if attr.path().is_ident("filterable") || attr.path().is_ident("sortable") {
                 attr.meta.require_path_only()?;
                 options.filterable |= attr.path().is_ident("filterable");
@@ -101,6 +109,14 @@ impl Options {
             } else {
                 field.attrs.push(attr);
             }
+        }
+        if let Some(attr) = from_attr
+            && (options.filterable || options.sortable || options.include.is_some())
+        {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "computed fields can't be filtered, sorted, or included",
+            ));
         }
         if let Some(include) = &options.include
             && (options.filterable || options.sortable)
@@ -118,6 +134,7 @@ impl Options {
 #[derive(Default)]
 struct Projection {
     names: HashSet<String>,
+    computed: Vec<TokenStream>,
     fields: Vec<TokenStream>,
     filters: Vec<(String, TokenStream)>,
     sorts: Vec<(String, TokenStream)>,
@@ -140,8 +157,16 @@ impl Projection {
             ));
         }
 
+        if let Some(compute) = options.from {
+            self.computed.push(quote! {
+                let #ident: #ty = ::laravel::api::__private::__compute(&__laravel_model, #compute);
+            });
+            self.fields.push(quote!(#ident));
+            return Ok(());
+        }
+
         if options.include.is_none() {
-            self.fields.push(quote!(#ident: model.#ident));
+            self.fields.push(quote!(#ident: __laravel_model.#ident));
             if !options.filterable && !options.sortable {
                 return Ok(());
             }
@@ -176,7 +201,7 @@ impl Projection {
         let (rows, exceeded_limit, project) = if let Some(inner) = collection {
             field.attrs.push(parse_quote!(#[__laravel_include(#limit)]));
             let project = quote! {
-                model.#ident.iter().map(|row| {
+                __laravel_model.#ident.iter().map(|row| {
                     let related: &<#inner as ::laravel::api::Resource>::Model = row;
                     <#inner>::from(related.clone())
                 }).collect()
@@ -190,9 +215,9 @@ impl Projection {
         } else {
             field.attrs.push(parse_quote!(#[__laravel_include]));
             let project = if let Some(inner) = option_inner(ty) {
-                quote!(model.#ident.as_ref().map(|row| <#inner>::from(row.clone())))
+                quote!(__laravel_model.#ident.as_ref().map(|row| <#inner>::from(row.clone())))
             } else {
-                quote!(<#ty>::from((*model.#ident).clone()))
+                quote!(<#ty>::from((*__laravel_model.#ident).clone()))
             };
             (
                 quote!(::core::option::Option::None),
@@ -205,7 +230,7 @@ impl Projection {
         self.includes.push((
             quote!(Self::#ident),
             quote! {
-                #[doc = "The relationship accepted by `ApiQuery::includes` and `ApiQuery::constrain`."]
+                #[doc = "The relationship accepted by `ApiQuery::includes` and `ApiIncludes::includes`."]
                 #[expect(non_upper_case_globals, reason = "the constant matches the relationship field")]
                 #vis const #ident: &'static ::laravel::api::Include<Self> = &::laravel::api::Include::<Self>::__new(
                     #name,
@@ -214,7 +239,8 @@ impl Projection {
                 );
             },
         ));
-        self.fields.push(quote!(#ident: requested(#name).then(|| #project)));
+        self.fields
+            .push(quote!(#ident: __laravel_requested(#name).then(|| #project)));
         field.ty = parse_quote!(::core::option::Option<#ty>);
         field
             .attrs
@@ -224,6 +250,7 @@ impl Projection {
     }
 
     fn implement(self, name: &syn::Ident, model: &Path) -> TokenStream {
+        let computed = self.computed;
         let fields = self.fields;
         let (filters, conditions): (Vec<_>, Vec<_>) = self.filters.into_iter().unzip();
         let (sorts, columns): (Vec<_>, Vec<_>) = self.sorts.into_iter().unzip();
@@ -262,7 +289,8 @@ impl Projection {
                     }
                 }
 
-                fn __project(model: #model, requested: impl Fn(&str) -> bool) -> Self {
+                fn __project(__laravel_model: #model, __laravel_requested: impl Fn(&str) -> bool) -> Self {
+                    #(#computed)*
                     Self { #(#fields),* }
                 }
             }

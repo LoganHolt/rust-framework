@@ -4,9 +4,9 @@
 
 ### Building APIs
 
-Define [API resources](docs/api.md) with `#[laravel::resource]` to choose which fields your clients receive. `ApiQuery` lets clients filter, sort, and request related records on a query you scope in your handler.
+Define [API resources](docs/api.md) with `#[laravel::resource]` to choose which fields your clients receive, including computed fields with `#[from(...)]`. `ApiQuery` lets clients filter, sort, paginate (with `paginate`, `simple_paginate`, or `cursor_paginate`), and request related records on a scoped query, while `ApiIncludes` loads requested relationships onto a single bound model.
 
-Add `#[laravel::endpoint]` to a handler to include its routes in an OpenAPI 3.1 document. Laravel describes request guards, validated inputs, and typed responses. Preview the reference locally with `api:docs` or run `api:export` to publish it with your own guides.
+Add `#[laravel::endpoint]` to a handler to include its routes in an OpenAPI 3.1 document. Laravel describes request guards, validated inputs, custom route-binding columns, and typed responses, and checks `example` bodies against the request type during export. Preview the reference locally with `api:docs` or run `api:export` to publish it with your own guides.
 
 ### Unsigned route keys
 

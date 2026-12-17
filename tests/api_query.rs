@@ -3,7 +3,7 @@ use laravel::api::{Schemas, document};
 use laravel::config::database::ConnectionConfig;
 use laravel::db;
 use laravel::model::{BelongsTo, HasMany, model};
-use laravel::pagination::Paginator;
+use laravel::pagination::{CursorPaginator, Paginator, SimplePaginator};
 use laravel::testing::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -102,6 +102,47 @@ async fn show(project: Project) -> Json<ProjectResource> {
     Json(ProjectResource::from(project))
 }
 
+#[laravel::endpoint]
+async fn show_with_includes(
+    project: Project,
+    query: ApiIncludes<ProjectResource>,
+) -> laravel::Result<Json<ProjectResource>> {
+    let query = query
+        .constrain(ProjectResource::invoices, Invoice::team_id.eq(1))
+        .constrain(ProjectResource::invoices, Invoice::paid.eq(false));
+    Ok(Json(query.load(project).await?))
+}
+
+#[laravel::endpoint]
+async fn simple_index(query: ApiQuery<ProjectResource>) -> laravel::Result<Json<SimplePaginator<ProjectResource>>> {
+    let projects = Project::query()
+        .filter(Project::team_id.eq(1))
+        .apply(query)
+        .simple_paginate(2)
+        .await?;
+    Ok(Json(projects))
+}
+
+#[laravel::endpoint]
+async fn cursor_index(query: ApiQuery<ProjectResource>) -> laravel::Result<Json<CursorPaginator<ProjectResource>>> {
+    let projects = Project::query()
+        .filter(Project::team_id.eq(1))
+        .apply(query)
+        .cursor_paginate(2)
+        .await?;
+    Ok(Json(projects))
+}
+
+#[laravel::endpoint]
+async fn show_by_owner(project: Project) -> Json<ProjectResource> {
+    Json(ProjectResource::from(project))
+}
+
+#[laravel::endpoint]
+async fn show_by_name(project: Project) -> Json<ProjectResource> {
+    Json(ProjectResource::from(project))
+}
+
 async fn preview(query: ApiQuery<ProjectResource>) -> laravel::Result<Json<Vec<ProjectResource>>> {
     if query.includes(ProjectResource::invoices) {
         return Err(laravel::abort(403));
@@ -127,7 +168,12 @@ fn app(connection: ConnectionConfig) -> Application {
         .with_routing(|routing, _| {
             routing.web(|route| {
                 route.get("/projects", index);
+                route.get("/projects/simple", simple_index);
+                route.get("/projects/cursor", cursor_index);
                 route.get("/projects/{project}", show);
+                route.get("/projects/{project}/details", show_with_includes);
+                route.get("/projects/by-owner/{project:owner_id}", show_by_owner);
+                route.get("/projects/by-name/{project:display_name}", show_by_name);
                 route.get("/preview", preview);
             });
         })
@@ -178,6 +224,14 @@ async fn filters_and_route_keys_respect_the_database_integer_range(app: Applicat
         assert_eq!(
             spec["paths"]["/projects/{project}"]["get"]["parameters"][0]["schema"]["maximum"],
             maximum
+        );
+        assert_eq!(
+            spec["paths"]["/projects/by-owner/{project}"]["get"]["parameters"][0]["schema"],
+            json!({"type": "integer", "minimum": 0, "maximum": maximum})
+        );
+        assert_eq!(
+            spec["paths"]["/projects/by-name/{project}"]["get"]["parameters"][0]["schema"],
+            json!({"type": "string"})
         );
 
         app.get(format!("/projects?filter[id]={maximum}"))
@@ -448,6 +502,222 @@ fn plain_resources_publish_the_json_the_handler_builds() -> laravel::Result<()> 
     let mut schemas = Schemas::default();
     let output = schemas.output::<Summary>()?;
     assert_eq!(schemas.resolve(&output)?["required"], json!(["openProjects"]));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn simple_and_cursor_paginators_work_with_api_query() -> laravel::Result<()> {
+    let app = app(ConnectionConfig::new("sqlite::memory:"));
+    app.scope(async || {
+        seed().await?;
+        let spec = document()?;
+
+        let simple = &spec["paths"]["/projects/simple"]["get"];
+        let simple_params = simple["parameters"].as_array().unwrap();
+        assert!(simple_params.iter().any(|p| p["name"] == "page"));
+        assert!(!simple_params.iter().any(|p| p["name"] == "cursor"));
+
+        let cursor = &spec["paths"]["/projects/cursor"]["get"];
+        let cursor_params = cursor["parameters"].as_array().unwrap();
+        let cursor_param = cursor_params.iter().find(|p| p["name"] == "cursor").unwrap();
+        assert_eq!(cursor_param["schema"]["type"], "string");
+        assert!(!cursor_params.iter().any(|p| p["name"] == "page"));
+        let cursor_props = &cursor["responses"]["200"]["content"]["application/json"]["schema"]["properties"];
+        assert!(cursor_props.get("next_cursor").is_some());
+        assert!(cursor_props.get("prev_cursor").is_some());
+
+        let page1 = app
+            .get("/projects/simple?filter[status]=active&sort=-displayName")
+            .await
+            .assert_ok()
+            .json();
+        assert_eq!(page1["data"].as_array().unwrap().len(), 2);
+        let page2 = app
+            .get(page1["next_page_url"].as_str().unwrap())
+            .await
+            .assert_ok()
+            .json();
+        assert_eq!(page2["data"][0]["id"], 3);
+        assert!(page2["next_page_url"].is_null());
+
+        let page1 = app
+            .get("/projects/cursor?filter[status]=active&sort=-displayName&include=owner")
+            .await
+            .assert_ok()
+            .json();
+        assert_eq!(page1["data"].as_array().unwrap().len(), 2);
+        assert_eq!(page1["data"][0]["owner"]["name"], "Sam");
+        assert!(page1["next_cursor"].is_string());
+
+        let page2 = app
+            .get(page1["next_page_url"].as_str().unwrap())
+            .await
+            .assert_ok()
+            .json();
+        assert_eq!(page2["data"].as_array().unwrap().len(), 1);
+        assert_eq!(page2["data"][0]["id"], 3);
+        assert_eq!(page2["data"][0]["owner"]["name"], "Sam");
+        assert!(page2["next_cursor"].is_null());
+
+        app.get("/projects/cursor?cursor=").await.assert_bad_request();
+        app.get("/projects/cursor?cursor=a&cursor=b").await.assert_bad_request();
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn single_record_includes_and_first_load_requested_relations() -> laravel::Result<()> {
+    let app = app(ConnectionConfig::new("sqlite::memory:"));
+    app.scope(async || {
+        seed().await?;
+        let spec = document()?;
+        let details = &spec["paths"]["/projects/{project}/details"]["get"];
+        let params: Vec<_> = details["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(params, vec!["project", "include"]);
+        assert_eq!(
+            details["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ProjectResourceWithIncludes"
+        );
+
+        let (plain, sql) = statements(async || Ok(app.get("/projects/1/details").await.assert_ok().json())).await?;
+        assert_eq!(sql.len(), 1, "only route binding, no relation queries: {sql:#?}");
+        assert_eq!(
+            plain,
+            json!({"id": 1, "ownerId": 7, "displayName": "Zephyr", "status": "active"})
+        );
+
+        let (loaded, sql) = statements(async || {
+            Ok(app
+                .get("/projects/1/details?include=owner,bills")
+                .await
+                .assert_ok()
+                .json())
+        })
+        .await?;
+        assert_eq!(sql.len(), 3, "route binding, owner, and bills: {sql:#?}");
+        assert_eq!(
+            loaded,
+            json!({
+                "id": 1,
+                "ownerId": 7,
+                "displayName": "Zephyr",
+                "status": "active",
+                "owner": {"name": "Sam"},
+                "bills": [{"id": 1}, {"id": 5}],
+            })
+        );
+
+        let ((), sql) = statements(async || {
+            for query in ["sort=displayName", "filter[status]=active", "page=1", "include=unknown"] {
+                app.get(format!("/projects/1/details?{query}"))
+                    .await
+                    .assert_bad_request();
+            }
+            Ok(())
+        })
+        .await?;
+        assert!(
+            sql.iter().all(|q| !q.contains("owners") && !q.contains("invoices")),
+            "invalid queries must run no relation queries: {sql:#?}"
+        );
+
+        db::query!("INSERT INTO invoices VALUES (11, 1, 1, true, false)")
+            .statement()
+            .await?;
+        app.get("/projects/1/details?include=bills")
+            .header("accept", "application/json")
+            .await
+            .assert_bad_request()
+            .assert_json_path("message", "The `bills` relationship exceeds its per-record limit of 2.");
+
+        let mut parts = axum::http::Request::get("/projects?include=owner")
+            .body(())?
+            .into_parts()
+            .0;
+        let query = ApiQuery::<ProjectResource>::from_request_parts(&mut parts, &()).await?;
+        let found = Project::query()
+            .filter(Project::id.eq(3))
+            .apply(query)
+            .first_or_fail()
+            .await?;
+        assert_eq!(found.display_name, "Atlas");
+        assert_eq!(found.owner.unwrap().unwrap().name, "Sam");
+
+        let mut parts = axum::http::Request::get("/projects").body(())?.into_parts().0;
+        let query = ApiQuery::<ProjectResource>::from_request_parts(&mut parts, &()).await?;
+        let missing = Project::query()
+            .filter(Project::id.eq(999))
+            .apply(query)
+            .first()
+            .await?;
+        assert!(missing.is_none());
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn computed_fields_and_unknown_route_binding_columns_behave_as_declared() -> laravel::Result<()> {
+    #[laravel::resource(model = Project)]
+    #[serde(rename_all = "camelCase")]
+    struct DetailedProject {
+        id: u64,
+        display_name: String,
+        #[from(|project| format!("{}:{}", project.id, project.display_name))]
+        label: String,
+        #[from(Self::is_active)]
+        active: bool,
+    }
+
+    impl DetailedProject {
+        fn is_active(project: &Project) -> bool {
+            matches!(project.status, Status::Active)
+        }
+    }
+
+    let app = app(ConnectionConfig::new("sqlite::memory:"));
+    app.scope(async || {
+        seed().await?;
+        let project = Project::find_or_fail(3).await?;
+        let resource = DetailedProject::from(project);
+        assert_eq!(
+            json!(resource),
+            json!({"id": 3, "displayName": "Atlas", "label": "3:Atlas", "active": true})
+        );
+
+        let mut schemas = Schemas::default();
+        let output = schemas.output::<DetailedProject>()?;
+        let resolved = schemas.resolve(&output)?;
+        assert_eq!(resolved["required"], json!(["id", "displayName", "label", "active"]));
+        assert_eq!(resolved["properties"]["label"]["type"], "string");
+        assert_eq!(resolved["properties"]["active"]["type"], "boolean");
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    #[laravel::endpoint]
+    async fn bad_binding(_project: Project) -> laravel::http::NoContent {
+        laravel::http::NoContent
+    }
+
+    let bad = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/projects/{project:nonexistent}", bad_binding);
+            });
+        })
+        .create();
+    let error = bad.scope(async || document()).await.unwrap_err();
+    assert!(error.to_string().contains("no `nonexistent` field"), "{error}");
 
     Ok(())
 }

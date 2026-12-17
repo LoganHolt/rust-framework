@@ -11,7 +11,7 @@ mod schema;
 mod security;
 
 #[cfg(feature = "database")]
-pub use query::{ApiQuery, ApplyQuery, Include, Resource, ResourceQuery};
+pub use query::{ApiIncludes, ApiQuery, ApplyQuery, Include, Resource, ResourceQuery};
 pub use schema::{ApiSchema, Contract, Schemas};
 
 #[doc(hidden)]
@@ -35,6 +35,10 @@ pub mod __private {
 
     pub fn __handler<H: RouteHandler<T>, T>(handler: H) -> HandlerId {
         HandlerId::of(handler)
+    }
+
+    pub fn __compute<M, T>(model: &M, compute: impl FnOnce(&M) -> T) -> T {
+        compute(model)
     }
 }
 

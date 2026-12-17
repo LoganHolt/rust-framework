@@ -14,6 +14,7 @@ pub struct Operation<'a> {
     pub(super) schemas: &'a mut Schemas,
     pub(super) authenticated: bool,
     pub(super) body: Option<Value>,
+    pub(super) check_example: Option<fn(&Value) -> Result<()>>,
     pub(super) path: Map<String, Value>,
     pub(super) query: Map<String, Value>,
     pub(super) responses: Map<String, Value>,
@@ -43,6 +44,7 @@ impl<'a> Operation<'a> {
             tag: resource.headline(),
             authenticated: false,
             body: None,
+            check_example: None,
             path: Map::new(),
             query: Map::new(),
             responses: Map::new(),
@@ -62,11 +64,21 @@ impl<'a> Operation<'a> {
     }
 
     pub fn example(&mut self, example: Value) -> Result<()> {
-        let body = self
-            .body
-            .as_mut()
-            .ok_or_else(|| Error::msg("`example` needs a request body"))?;
-        body["content"]["application/json"]["example"] = example;
+        let Some(body) = self.body.as_ref() else {
+            return Err(Error::msg("`example` needs a request body"));
+        };
+        if let Some(check) = self.check_example {
+            check(&example)?;
+        }
+        check_unknown_fields(
+            &example,
+            &body["content"]["application/json"]["schema"],
+            self.schemas,
+            "",
+        )?;
+        if let Some(body) = self.body.as_mut() {
+            body["content"]["application/json"]["example"] = example;
+        }
         Ok(())
     }
 
@@ -75,8 +87,16 @@ impl<'a> Operation<'a> {
     }
 
     pub fn json<T: ApiSchema>(&mut self, status: u16, description: &str) -> Result<()> {
-        if T::PAGINATED && (200..300).contains(&status) && !self.query.contains_key("page") {
-            self.parameter("page", false, json!({"type": "integer", "minimum": 1, "default": 1}))?;
+        if (200..300).contains(&status) {
+            match T::__PAGE_PARAM {
+                Some("page") if !self.query.contains_key("page") => {
+                    self.parameter("page", false, json!({"type": "integer", "minimum": 1, "default": 1}))?;
+                }
+                Some("cursor") if !self.query.contains_key("cursor") => {
+                    self.parameter("cursor", false, json!({"type": "string"}))?;
+                }
+                _ => {}
+            }
         }
         let schema = self.schemas.output::<T>()?;
         self.responses.insert(
@@ -148,4 +168,48 @@ impl<'a> Operation<'a> {
         spec["responses"] = Value::Object(self.responses);
         Ok((self.id, spec))
     }
+}
+
+fn check_unknown_fields(value: &Value, schema: &Value, schemas: &Schemas, prefix: &str) -> Result<()> {
+    let schema = schemas.resolve(schema)?;
+    if let Some([inner, null]) = schema.get("anyOf").and_then(Value::as_array).map(Vec::as_slice)
+        && *null == json!({"type": "null"})
+    {
+        return if value.is_null() {
+            Ok(())
+        } else {
+            check_unknown_fields(value, inner, schemas, prefix)
+        };
+    }
+
+    match value {
+        Value::Object(fields) => {
+            if schema.get("additionalProperties").is_none()
+                && let Some(properties) = schema.get("properties").and_then(Value::as_object)
+            {
+                for (name, child) in fields {
+                    let path = if prefix.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{prefix}.{name}")
+                    };
+                    let Some(property) = properties.get(name) else {
+                        return Err(Error::msg(format!("`example` has unknown field `{path}`")));
+                    };
+                    check_unknown_fields(child, property, schemas, &path)?;
+                }
+            }
+        }
+        Value::Array(items) => {
+            if let Some(item_schema) = schema.get("items") {
+                for (index, item) in items.iter().enumerate() {
+                    let path = format!("{prefix}[{index}]");
+                    check_unknown_fields(item, item_schema, schemas, &path)?;
+                }
+            }
+        }
+        _ => {}
+    }
+
+    Ok(())
 }

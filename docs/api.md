@@ -110,7 +110,21 @@ pub async fn show(
 }
 ```
 
-For a route like `/projects/{project}`, [route model binding](models.md#route-model-binding) finds the project or returns a `404` response. Once the policy allows the user to view the project, `ProjectResource::from` copies its `id` and `name`. Adding a column to the model later won't add it to the response.
+For a route like `/projects/{project}`, [route model binding](models.md#route-model-binding) finds the project or returns a `404` response. If the route binds a different column, such as `/projects/{project:slug}`, Laravel uses that column's type in the OpenAPI document as well. Once the policy allows the user to view the project, `ProjectResource::from` copies its `id` and `name`. Adding a column to the model later won't add it to the response.
+
+Sometimes a client needs a value your model doesn't store directly, such as a formatted label or a derived flag. Keep `model = Project` and add `#[from(...)]` with a closure or function that borrows the model:
+
+```rust
+#[laravel::resource(model = Project)]
+pub struct ProjectResource {
+    pub id: i64,
+    pub name: String,
+    #[from(|project| format!("prj_{}", project.id))]
+    pub public_id: String,
+}
+```
+
+Laravel computes each `#[from(...)]` field before copying the remaining columns, so you can read fields from the model even when the resource also returns them directly. Computed fields aren't database columns, so you can't combine `#[from(...)]` with `#[filterable]`, `#[sortable]`, or `#[include]`.
 
 <a name="creating-a-record"></a>
 ### Creating a record
@@ -223,7 +237,7 @@ GET /api/projects?filter[status]=active&sort=-name&page=2
 
 Each filter looks for an exact match. To sort in ascending order, omit the `-` before `name`. A client may sort by one field at a time. The project's key breaks ties when two projects have the same name. An unknown filter or sort field results in a `400` response.
 
-The [paginator](pagination.md#converting-results-to-json) includes the matching resources under `data`, alongside the total number of matches and links to the other pages. For a short list that doesn't need pagination, call `get()` instead and return `Json<Vec<ProjectResource>>`.
+The [paginator](pagination.md#converting-results-to-json) includes the matching resources under `data`, alongside the total number of matches and links to the other pages. You may also call `simple_paginate` to return a `SimplePaginator<ProjectResource>` without a total count, or `cursor_paginate` to return a `CursorPaginator<ProjectResource>` that uses a `cursor` query parameter instead of `page`. For a short list that doesn't need pagination, call `get()` instead and return `Json<Vec<ProjectResource>>`. When you only need the first matching resource, call `first()` or `first_or_fail()`.
 
 <a name="including-relationships"></a>
 ### Including relationships
@@ -268,6 +282,26 @@ Clients may request several direct relationships by separating their names with 
 
 By default, Laravel allows up to 100 invoices per project. You may set a smaller limit with `#[include(limit = 10)]`. If any project on the page exceeds the limit, Laravel returns a `400` response for the whole page rather than sending a partial list. For a long invoice history, give invoices their own paginated route.
 
+When a `show` endpoint already receives a bound model, clients may still want to request related records with `?include=invoices`. Take an `ApiIncludes<ProjectResource>` argument instead of `ApiQuery<ProjectResource>`, then call `load` to fetch only the requested relationships onto that model:
+
+```rust
+/// Get a project
+#[laravel::endpoint(response(403, "You can't view this project."))]
+pub async fn show(
+    Authenticated(user): Authenticated<User>,
+    project: Project,
+    query: ApiIncludes<ProjectResource>,
+) -> laravel::Result<Json<ProjectResource>> {
+    user.authorize(ProjectPolicy::view, &project).await?;
+
+    let project = query.load(project).await?;
+
+    Ok(Json(project))
+}
+```
+
+Because `ApiIncludes` accepts only `include`, Laravel documents only the `include` parameter on `/projects/{project}` and rejects `filter` or `sort` parameters with a `400` response. When the client leaves `include` out, `load` runs no extra queries.
+
 <a name="authorizing-an-include"></a>
 ### Authorizing an include
 
@@ -305,7 +339,7 @@ pub async fn index(
 
 The `filter` limits the projects to the user's team. The constraint applies only to the invoices Laravel loads for those projects. A project with only draft invoices still appears in the list, and its `invoices` array is empty when requested.
 
-The `#[include]` attribute doesn't check permissions. If another endpoint accepts the same `ApiQuery`, apply the policy there too, or use a resource without the `invoices` field.
+The `#[include]` attribute doesn't check permissions. If another endpoint accepts `ApiQuery` or `ApiIncludes` for the same resource, call `includes` and `constrain` there too, or use a resource without the `invoices` field.
 
 <a name="documenting-your-api"></a>
 ## Documenting your API
@@ -329,6 +363,8 @@ To document a decision your handler makes, add a `response` to the attribute. Fo
 ```
 
 You may omit the response type to supply a description alone. If you build a response by hand or return `Json<Value>`, specify the successful response too, as in `response(200, ProjectResource, "The requested project.")`. An explicit success response replaces the one Laravel would infer. These descriptions don't change what your handler returns.
+
+When you add an `example`, Laravel checks it against the handler's request body type during export. If you rename a field or change its type without updating the example, `api:export` fails rather than publishing a stale example.
 
 <a name="describing-your-data"></a>
 ### Describing your data

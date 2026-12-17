@@ -1,6 +1,7 @@
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::{ApiSchema, Operation};
+use super::{ApiSchema, Operation, Schemas};
 use crate::auth::{Auth, Authenticatable, Authenticated};
 use crate::config::Section;
 use crate::container::Inject;
@@ -32,24 +33,25 @@ impl<T> Argument for Authenticated<T> {
     }
 }
 
-impl<T: ApiSchema + ValidatesRequest> Argument for Valid<T> {
+impl<T: ApiSchema + DeserializeOwned + ValidatesRequest> Argument for Valid<T> {
     fn describe(op: &mut Operation<'_>) -> Result<()> {
         Json::<T>::describe(op)
     }
 }
 
-impl<T: ApiSchema + ValidatesRequest> Argument for ValidRequest<T> {
+impl<T: ApiSchema + DeserializeOwned + ValidatesRequest> Argument for ValidRequest<T> {
     fn describe(op: &mut Operation<'_>) -> Result<()> {
         Json::<T>::describe(op)
     }
 }
 
-impl<T: ApiSchema> Argument for Json<T> {
+impl<T: ApiSchema + DeserializeOwned> Argument for Json<T> {
     fn describe(op: &mut Operation<'_>) -> Result<()> {
         op.body = Some(json!({
             "required": true,
             "content": {"application/json": {"schema": op.schemas.input::<T>()?}},
         }));
+        op.check_example = Some(check_example::<T>);
         op.status(400, "Invalid JSON body");
         op.responses.insert("422".into(), json!({
             "description": "Validation failed",
@@ -63,6 +65,12 @@ impl<T: ApiSchema> Argument for Json<T> {
         }));
         Ok(())
     }
+}
+
+fn check_example<T: DeserializeOwned>(example: &Value) -> Result<()> {
+    serde_json::from_value::<T>(example.clone())
+        .map(|_| ())
+        .map_err(|error| Error::msg(format!("`example` doesn't match the request body: {error}")))
 }
 
 impl<T: ApiSchema + QueryInput> Argument for Query<T> {
@@ -115,12 +123,7 @@ impl<T: RouteModel<Key: ApiSchema>> Argument<ModelBinding> for T {
 impl<T: RouteModel<Key: ApiSchema>> Argument for Bound<T> {
     fn describe(op: &mut Operation<'_>) -> Result<()> {
         if let Some(parameter) = op.route.placeholders().find(|p| p.name == T::PARAMETER) {
-            let schema = match parameter.field {
-                Some(_) => json!({"type": "string"}),
-                None => op.schemas.input::<T::Key>()?,
-            };
-            #[cfg(feature = "database")]
-            let schema = bound_schema::<T>(schema)?;
+            let schema = bound_schema::<T>(parameter.field, op.schemas)?;
             op.path.insert(parameter.name.to_owned(), schema);
         }
         op.status(404, "Not found");
@@ -157,22 +160,53 @@ fn narrow_unsigned_max(mut schema: Value, connection: Option<&str>) -> Result<Va
 }
 
 #[cfg(feature = "database")]
-fn bound_schema<T: 'static>(schema: Value) -> Result<Value> {
-    if let Some(binding) = inventory::iter::<crate::model::__RouteBinding>
+fn bound_schema<T: RouteModel<Key: ApiSchema>>(field: Option<&str>, schemas: &mut Schemas) -> Result<Value> {
+    let binding = inventory::iter::<crate::model::__RouteBinding>
         .into_iter()
-        .find(|binding| (binding.matches_extractor)(std::any::TypeId::of::<T>()))
-    {
-        return narrow_unsigned_max(schema, binding.connection);
+        .find(|binding| (binding.matches_extractor)(std::any::TypeId::of::<T>()));
+    let schema = match (field, binding) {
+        (Some(field), Some(binding)) => {
+            let field_schema = (binding.field_schema)(field, schemas)
+                .ok_or_else(|| Error::msg(format!("`{}` has no `{field}` field", binding.model)))??;
+            unwrap_nullable(field_schema)
+        }
+        (Some(_), None) => json!({"type": "string"}),
+        (None, _) => unwrap_nullable(schemas.input::<T::Key>()?),
+    };
+    match binding {
+        Some(binding) => narrow_unsigned_max(schema, binding.connection),
+        None => Ok(schema),
     }
-    Ok(schema)
+}
+
+#[cfg(not(feature = "database"))]
+fn bound_schema<T: RouteModel<Key: ApiSchema>>(field: Option<&str>, schemas: &mut Schemas) -> Result<Value> {
+    match field {
+        Some(_) => Ok(json!({"type": "string"})),
+        None => Ok(unwrap_nullable(schemas.input::<T::Key>()?)),
+    }
+}
+
+#[cfg(feature = "database")]
+fn describe_includes<T: super::Resource + ApiSchema>(op: &mut Operation<'_>) -> Result<()> {
+    if !T::INCLUDES.is_empty() {
+        op.schemas.expanded = Some(std::any::type_name::<T>());
+        op.parameter(
+            "include",
+            false,
+            json!({
+                "type": "array", "minItems": 1, "uniqueItems": true,
+                "items": {"type": "string", "enum": T::INCLUDES},
+            }),
+        )?;
+        op.query["include"]["explode"] = json!(false);
+    }
+    Ok(())
 }
 
 #[cfg(feature = "database")]
 impl<T: super::Resource + ApiSchema> Argument for super::ApiQuery<T> {
     fn describe(op: &mut Operation<'_>) -> Result<()> {
-        if !T::INCLUDES.is_empty() {
-            op.schemas.expanded = Some(std::any::type_name::<T>());
-        }
         if !T::FILTERS.is_empty() {
             let schema = op.schemas.output::<T>()?;
             let connection = <T::Model as crate::model::Model>::META.connection;
@@ -191,17 +225,16 @@ impl<T: super::Resource + ApiSchema> Argument for super::ApiQuery<T> {
                 .collect();
             op.parameter("sort", false, json!({"type":"string", "enum": sorts}))?;
         }
-        if !T::INCLUDES.is_empty() {
-            op.parameter(
-                "include",
-                false,
-                json!({
-                    "type": "array", "minItems": 1, "uniqueItems": true,
-                    "items": {"type": "string", "enum": T::INCLUDES},
-                }),
-            )?;
-            op.query["include"]["explode"] = json!(false);
-        }
+        describe_includes::<T>(op)?;
+        op.status(400, "Invalid resource query");
+        Ok(())
+    }
+}
+
+#[cfg(feature = "database")]
+impl<T: super::Resource + ApiSchema> Argument for super::ApiIncludes<T> {
+    fn describe(op: &mut Operation<'_>) -> Result<()> {
+        describe_includes::<T>(op)?;
         op.status(400, "Invalid resource query");
         Ok(())
     }

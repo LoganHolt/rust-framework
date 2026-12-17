@@ -6,14 +6,14 @@ use std::fmt;
 
 use crate::db::{Builder, Condition, Order};
 use crate::model::Model;
-use crate::pagination::Paginator;
+use crate::pagination::{CursorPaginator, Paginator, SimplePaginator};
 use crate::validation::InputValue;
 
 /// A model's public fields and the queries its resource accepts.
 ///
 /// `#[laravel::resource(model = Project)]` implements this trait and `From<Project>`.
 /// Converting a model with `From` omits every `#[include]` field, even if the model has
-/// already loaded the relationship. Only [`ApiQuery`] requests those fields.
+/// already loaded the relationship. Only [`ApiQuery`] and [`ApiIncludes`] request those fields.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a model resource",
     note = "declare the resource with `#[laravel::resource(model = Model)]`"
@@ -150,25 +150,119 @@ impl<R: Resource> ApiQuery<R> {
     /// applying the query. `#[include]` does not authorize the request.
     #[must_use]
     pub fn includes(&self, relation: &Include<R>) -> bool {
-        self.includes.iter().any(|item| item.relation.name == relation.name)
+        has_include(&self.includes, relation)
     }
 
     /// Restrict a requested relationship to rows matching `condition`. Each call adds to
     /// the relationship's filters. An unrequested relationship stays unloaded.
     #[must_use]
     pub fn constrain(mut self, relation: &Include<R>, condition: Condition) -> Self {
-        if let Some(item) = self
-            .includes
-            .iter_mut()
-            .find(|item| item.relation.name == relation.name)
-        {
-            item.condition = Some(match item.condition.take() {
-                Some(existing) => existing & condition,
-                None => condition,
-            });
-        }
-
+        constrain_include(&mut self.includes, relation, condition);
         self
+    }
+}
+
+/// The relationships a client requested on a single-record endpoint.
+///
+/// Use `ApiIncludes` on `show`-style endpoints that take a bound model and only accept
+/// `?include=...`. It rejects unknown parameters such as `filter` or `sort` with
+/// `400 Bad Request`, documents only the `include` parameter in OpenAPI, and loads the
+/// requested relationships onto the model when you call [`load`](Self::load).
+///
+/// ```no_run
+/// use laravel::model::{HasMany, model};
+/// use laravel::prelude::*;
+///
+/// #[model]
+/// pub struct Project {
+///     pub id: i64,
+///     pub name: String,
+///     #[has_many]
+///     pub invoices: HasMany<Invoice>,
+/// }
+///
+/// #[model]
+/// pub struct Invoice {
+///     pub id: i64,
+///     pub project_id: i64,
+///     pub total_cents: i64,
+/// }
+///
+/// #[laravel::resource(model = Invoice)]
+/// struct InvoiceResource {
+///     id: i64,
+///     total_cents: i64,
+/// }
+///
+/// #[laravel::resource(model = Project)]
+/// struct ProjectResource {
+///     id: i64,
+///     name: String,
+///     #[include]
+///     invoices: Vec<InvoiceResource>,
+/// }
+///
+/// #[laravel::endpoint]
+/// async fn show(project: Project, query: ApiIncludes<ProjectResource>) -> laravel::Result<Json<ProjectResource>> {
+///     Ok(Json(query.load(project).await?))
+/// }
+/// ```
+#[derive(Debug)]
+pub struct ApiIncludes<R: Resource> {
+    includes: Vec<Requested<R>>,
+}
+
+impl<R: Resource> ApiIncludes<R> {
+    /// Whether the client requested this relationship. Check permissions here before
+    /// calling [`load`](Self::load). `#[include]` does not authorize the request.
+    #[must_use]
+    pub fn includes(&self, relation: &Include<R>) -> bool {
+        has_include(&self.includes, relation)
+    }
+
+    /// Restrict a requested relationship to rows matching `condition`. Each call adds to
+    /// the relationship's filters. An unrequested relationship stays unloaded.
+    #[must_use]
+    pub fn constrain(mut self, relation: &Include<R>, condition: Condition) -> Self {
+        constrain_include(&mut self.includes, relation, condition);
+        self
+    }
+
+    /// Load the requested relationships onto `model` and project it into `R`.
+    ///
+    /// Runs no queries when the client didn't request any relationships.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if loading a relationship fails or a requested collection exceeds its limit.
+    #[track_caller]
+    pub fn load(self, mut model: R::Model) -> impl Future<Output = crate::Result<R>> + Send {
+        let mut loader = crate::model::__query::<R::Model>();
+        let mut includes = Vec::with_capacity(self.includes.len());
+        for item in self.includes {
+            loader = (item.relation.load)(loader, item.condition);
+            includes.push(item.relation);
+        }
+        async move {
+            if !includes.is_empty() {
+                laravel_database::model::__load_query(std::slice::from_mut(&mut model), loader).await?;
+                check_limits(&includes, std::slice::from_ref(&model))?;
+            }
+            Ok(project(&includes, model))
+        }
+    }
+}
+
+fn has_include<R: Resource>(includes: &[Requested<R>], relation: &Include<R>) -> bool {
+    includes.iter().any(|item| item.relation.name == relation.name)
+}
+
+fn constrain_include<R: Resource>(includes: &mut [Requested<R>], relation: &Include<R>, condition: Condition) {
+    if let Some(item) = includes.iter_mut().find(|item| item.relation.name == relation.name) {
+        item.condition = Some(match item.condition.take() {
+            Some(existing) => existing & condition,
+            None => condition,
+        });
     }
 }
 
@@ -220,8 +314,40 @@ impl<R: Resource> ResourceQuery<R> {
         let rows = self.builder.get();
         async move {
             let models = rows.await?;
-            self.check_limits(&models)?;
-            Ok(models.into_iter().map(|model| self.project(model)).collect())
+            check_limits(&self.includes, &models)?;
+            Ok(models.into_iter().map(|model| project(&self.includes, model)).collect())
+        }
+    }
+
+    /// Fetch the first matching resource, or `None` when no row matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails or a requested collection exceeds its limit.
+    #[track_caller]
+    pub fn first(self) -> impl Future<Output = crate::Result<Option<R>>> + Send {
+        let row = self.builder.first();
+        async move {
+            let Some(model) = row.await? else {
+                return Ok(None);
+            };
+            check_limits(&self.includes, std::slice::from_ref(&model))?;
+            Ok(Some(project(&self.includes, model)))
+        }
+    }
+
+    /// Fetch the first matching resource, or fail with `404 Not Found` when no row matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no row matches, the query fails, or a requested collection exceeds its limit.
+    #[track_caller]
+    pub fn first_or_fail(self) -> impl Future<Output = crate::Result<R>> + Send {
+        let row = self.builder.first_or_fail();
+        async move {
+            let model = row.await?;
+            check_limits(&self.includes, std::slice::from_ref(&model))?;
+            Ok(project(&self.includes, model))
         }
     }
 
@@ -235,26 +361,56 @@ impl<R: Resource> ResourceQuery<R> {
         let page = self.builder.paginate(per_page);
         async move {
             let page = page.await?;
-            self.check_limits(page.items())?;
-            Ok(page.with_query_string().map(|model| self.project(model)))
+            check_limits(&self.includes, page.items())?;
+            Ok(page.with_query_string().map(|model| project(&self.includes, model)))
         }
     }
 
-    fn check_limits(&self, models: &[R::Model]) -> crate::Result<()> {
-        for relation in &self.includes {
-            if let Some(limit) = models.iter().find_map(relation.exceeded_limit) {
-                let message = format!(
-                    "The `{}` relationship exceeds its per-record limit of {limit}.",
-                    relation.name
-                );
-                return Err(crate::abort_with(400, message));
-            }
+    /// Fetch one page without counting total rows, keeping the query string in the page links.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails or a requested collection on this page exceeds its limit.
+    #[track_caller]
+    pub fn simple_paginate(self, per_page: u64) -> impl Future<Output = crate::Result<SimplePaginator<R>>> + Send {
+        let page = self.builder.simple_paginate(per_page);
+        async move {
+            let page = page.await?;
+            check_limits(&self.includes, page.items())?;
+            Ok(page.with_query_string().map(|model| project(&self.includes, model)))
         }
-
-        Ok(())
     }
 
-    fn project(&self, model: R::Model) -> R {
-        R::__project(model, |name| self.includes.iter().any(|item| item.name == name))
+    /// Fetch one cursor-paginated page, keeping the query string in the page links.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails or a requested collection on this page exceeds its limit.
+    #[track_caller]
+    pub fn cursor_paginate(self, per_page: u64) -> impl Future<Output = crate::Result<CursorPaginator<R>>> + Send {
+        let page = self.builder.cursor_paginate(per_page);
+        async move {
+            let page = page.await?;
+            check_limits(&self.includes, page.items())?;
+            Ok(page.with_query_string().map(|model| project(&self.includes, model)))
+        }
     }
+}
+
+fn check_limits<R: Resource>(includes: &[&'static Include<R>], models: &[R::Model]) -> crate::Result<()> {
+    for relation in includes {
+        if let Some(limit) = models.iter().find_map(relation.exceeded_limit) {
+            let message = format!(
+                "The `{}` relationship exceeds its per-record limit of {limit}.",
+                relation.name
+            );
+            return Err(crate::abort_with(400, message));
+        }
+    }
+
+    Ok(())
+}
+
+fn project<R: Resource>(includes: &[&'static Include<R>], model: R::Model) -> R {
+    R::__project(model, |name| includes.iter().any(|item| item.name == name))
 }
