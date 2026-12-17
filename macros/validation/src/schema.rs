@@ -267,10 +267,9 @@ fn description(attrs: &[Attribute]) -> Option<TokenStream> {
             None
         })
         .collect();
-    (!lines.is_empty()).then(|| {
-        let text = lines.join("\n");
-        quote!(__schema["description"] = __api::json!(#text);)
-    })
+    let joined = lines.join("\n");
+    let text = joined.trim();
+    (!text.is_empty()).then(|| quote!(__schema["description"] = __api::json!(#text);))
 }
 
 fn variant_name(name: &str, case: Option<&syn::LitStr>) -> syn::Result<String> {

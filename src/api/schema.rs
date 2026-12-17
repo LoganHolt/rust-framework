@@ -134,7 +134,7 @@ impl Schemas {
             .collect()
     }
 
-    // Path and query structs become individual parameters, so their wrappers may be unused.
+    // Path and query structs become individual parameters, so their wrappers may be unused...
     pub(super) fn referenced_by(mut self, paths: &Map<String, Value>) -> Map<String, Value> {
         let mut pending: Vec<_> = paths.values().collect();
         let mut used = HashSet::new();
@@ -192,6 +192,7 @@ pub fn define<T>(
     }
 
     // Reserve the name before visiting recursive fields. A failed branch may refer back to it...
+    let previous = expanded.then(|| schemas.expanded.take()).flatten();
     let order = schemas.definitions.len();
     let definition = |schema| Definition {
         owner,
@@ -200,7 +201,11 @@ pub fn define<T>(
         schema,
     };
     schemas.definitions.insert(name.clone(), definition(Value::Null));
-    match build(schemas, expanded) {
+    let built = build(schemas, expanded);
+    if previous.is_some() {
+        schemas.expanded = previous;
+    }
+    match built {
         Ok(schema) => {
             schemas.definitions.insert(name, definition(schema));
             Ok(reference)

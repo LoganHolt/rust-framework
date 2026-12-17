@@ -427,7 +427,7 @@ pub fn __with_bounded<M: Model, R: Relation<M>>(
     query: Builder<M>,
     relation: R,
     condition: Option<Condition>,
-    limit: u64,
+    limit: Option<u64>,
 ) -> Builder<M> {
     let name = relation.__relation().name();
     let existing = query.eager.iter().find_map(|loader| {
@@ -436,9 +436,12 @@ pub fn __with_bounded<M: Model, R: Relation<M>>(
     });
 
     query.with(relation.query(|related| {
-        let related = existing.unwrap_or(related);
-        let limit = related.select.limit.map_or(limit, |current| current.min(limit));
-        related.filter(condition).limit(limit)
+        let mut related = existing.unwrap_or(related).filter(condition);
+        if let Some(limit) = limit {
+            let limit = related.select.limit.map_or(limit, |current| current.min(limit));
+            related = related.limit(limit);
+        }
+        related
     }))
 }
 

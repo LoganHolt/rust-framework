@@ -131,8 +131,8 @@ pub(crate) fn expand(endpoint: Endpoint, function: ItemFn) -> syn::Result<TokenS
     Ok(quote! {
         #function
         ::laravel::__inventory::submit! {
-            ::laravel::api::__Endpoint {
-                handler: || ::laravel::api::__handler(#name),
+            ::laravel::api::__private::__Endpoint {
+                handler: || ::laravel::api::__private::__handler(#name),
                 docs: &[#(#docs),*],
                 describe: |op| {
                     #id

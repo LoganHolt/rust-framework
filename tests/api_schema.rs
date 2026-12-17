@@ -24,9 +24,9 @@ fn requests_publish_static_rules_without_calling_application_code() -> laravel::
         display_name: Sometimes<String>,
         #[validate(max_length(200))]
         summary: Sometimes<Option<String>>,
-        #[validate(max_items(3))]
+        #[validate(required, max_items(3))]
         contacts: Vec<Contact>,
-        #[validate(each(max_length(10)), min_items(1), distinct)]
+        #[validate(each(required, max_length(10)), min_items(1), distinct)]
         tags: Vec<String>,
         #[validate(one_of([choice()]))]
         category: String,
@@ -54,12 +54,13 @@ fn requests_publish_static_rules_without_calling_application_code() -> laravel::
     assert_eq!(fields["category"], json!({"type": "string"}));
     assert_eq!(
         fields["tags"],
-        json!({"type": "array", "items": {"type": "string", "maxLength": 10}, "minItems": 1, "uniqueItems": true})
+        json!({"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 10}, "minItems": 1, "uniqueItems": true})
     );
     assert_eq!(
         fields["priority"],
         json!({"type": "integer", "minimum": -5, "maximum": 10})
     );
+    assert_eq!(fields["contacts"]["minItems"], 1);
     assert_eq!(fields["contacts"]["maxItems"], 3);
     assert_eq!(
         schemas.resolve(&fields["contacts"]["items"])?,

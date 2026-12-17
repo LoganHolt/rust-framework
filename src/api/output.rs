@@ -21,9 +21,6 @@ impl<T: Output, E> Output for Result<T, E> {
 
 impl<T: ApiSchema> Output for Json<T> {
     fn describe(op: &mut Operation<'_>) -> Result<()> {
-        if T::PAGINATED && !op.query.contains_key("page") {
-            op.parameter("page", false, json!({"type": "integer", "minimum": 1, "default": 1}))?;
-        }
         op.json::<T>(200, "OK")
     }
 }

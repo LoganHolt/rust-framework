@@ -37,7 +37,7 @@ impl Export {
         json.push(b'\n');
 
         let path = crate::config().app.base_path.join(&self.output);
-        if let Some(directory) = path.parent() {
+        if let Some(directory) = path.parent().filter(|directory| !directory.as_os_str().is_empty()) {
             tokio::fs::create_dir_all(directory)
                 .await
                 .with_context(|| format!("failed to create `{}`", directory.display()))?;

@@ -1,10 +1,10 @@
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{ApiSchema, Operation};
 use crate::auth::{Auth, Authenticatable, Authenticated};
 use crate::config::Section;
 use crate::container::Inject;
-use crate::http::{Json, Query, QueryInput, Request};
+use crate::http::{Json, Query, QueryInput, Request, RequestId};
 use crate::routing::{Bound, Params, RouteInfoInternals, RouteModel};
 use crate::session::Session;
 use crate::validation::{Valid, ValidRequest, ValidatesRequest};
@@ -18,6 +18,7 @@ pub trait Argument<K = ()> {
 }
 
 impl Argument for Request {}
+impl Argument for RequestId {}
 impl Argument for Session {}
 impl<T: ?Sized> Argument for Inject<T> {}
 impl<T> Argument for Section<T> {}
@@ -94,7 +95,7 @@ impl<T: ApiSchema> Argument for Params<T> {
                 _ => Some(&schema),
             };
             if let Some(field) = field {
-                op.path.insert(param.name.to_owned(), field.clone());
+                op.path.insert(param.name.to_owned(), unwrap_nullable(field.clone()));
             }
         }
         op.status(404, "Not found");
@@ -119,7 +120,7 @@ impl<T: RouteModel<Key: ApiSchema>> Argument for Bound<T> {
                 None => op.schemas.input::<T::Key>()?,
             };
             #[cfg(feature = "database")]
-            let schema = column_schema::<T>(schema)?;
+            let schema = bound_schema::<T>(schema)?;
             op.path.insert(parameter.name.to_owned(), schema);
         }
         op.status(404, "Not found");
@@ -127,14 +128,41 @@ impl<T: RouteModel<Key: ApiSchema>> Argument for Bound<T> {
     }
 }
 
-#[cfg(feature = "database")]
-fn column_schema<T: 'static>(mut schema: serde_json::Value) -> Result<serde_json::Value> {
-    if schema["maximum"].as_u64() == Some(u64::MAX)
-        && let Some(binding) = inventory::iter::<crate::model::__RouteBinding>
-            .into_iter()
-            .find(|binding| (binding.matches_extractor)(std::any::TypeId::of::<T>()))
+fn unwrap_nullable(mut schema: Value) -> Value {
+    let description = schema.get("description").cloned();
+    if let Some([inner, null]) = schema
+        .get_mut("anyOf")
+        .and_then(Value::as_array_mut)
+        .map(Vec::as_mut_slice)
+        && *null == json!({"type": "null"})
     {
-        schema["maximum"] = json!(crate::model::unsigned_max(binding.connection)?);
+        let mut inner = std::mem::take(inner);
+        if let Some(description) = description
+            && inner.is_object()
+            && inner.get("description").is_none()
+        {
+            inner["description"] = description;
+        }
+        return inner;
+    }
+    schema
+}
+
+#[cfg(feature = "database")]
+fn narrow_unsigned_max(mut schema: Value, connection: Option<&str>) -> Result<Value> {
+    if schema["maximum"].as_u64() == Some(u64::MAX) {
+        schema["maximum"] = json!(crate::model::unsigned_max(connection)?);
+    }
+    Ok(schema)
+}
+
+#[cfg(feature = "database")]
+fn bound_schema<T: 'static>(schema: Value) -> Result<Value> {
+    if let Some(binding) = inventory::iter::<crate::model::__RouteBinding>
+        .into_iter()
+        .find(|binding| (binding.matches_extractor)(std::any::TypeId::of::<T>()))
+    {
+        return narrow_unsigned_max(schema, binding.connection);
     }
     Ok(schema)
 }
@@ -147,15 +175,13 @@ impl<T: super::Resource + ApiSchema> Argument for super::ApiQuery<T> {
         }
         if !T::FILTERS.is_empty() {
             let schema = op.schemas.output::<T>()?;
+            let connection = <T::Model as crate::model::Model>::META.connection;
             for field in T::FILTERS {
                 let property = op.schemas.resolve(&schema)?["properties"]
                     .get(field)
                     .ok_or_else(|| Error::msg(format!("no public schema for filter `{field}`")))?;
-                op.parameter(
-                    &format!("filter[{field}]"),
-                    false,
-                    column_schema::<T::Model>(property.clone())?,
-                )?;
+                let filter_schema = narrow_unsigned_max(unwrap_nullable(property.clone()), connection)?;
+                op.parameter(&format!("filter[{field}]"), false, filter_schema)?;
             }
         }
         if !T::SORTS.is_empty() {

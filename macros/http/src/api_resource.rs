@@ -181,8 +181,9 @@ impl Projection {
                     <#inner>::from(related.clone())
                 }).collect()
             };
+            let max_rows = u64::from(limit) + 1;
             (
-                u64::from(limit) + 1,
+                quote!(::core::option::Option::Some(#max_rows)),
                 quote!(|parent| (parent.#ident.len() > #limit as usize).then_some(#limit)),
                 project,
             )
@@ -193,19 +194,26 @@ impl Projection {
             } else {
                 quote!(<#ty>::from((*model.#ident).clone()))
             };
-            (1, quote!(|_| ::core::option::Option::None), project)
+            (
+                quote!(::core::option::Option::None),
+                quote!(|_| ::core::option::Option::None),
+                project,
+            )
         };
 
         let vis = &field.vis;
-        self.includes.push((quote!(Self::#ident), quote! {
+        self.includes.push((
+            quote!(Self::#ident),
+            quote! {
                 #[doc = "The relationship accepted by `ApiQuery::includes` and `ApiQuery::constrain`."]
                 #[expect(non_upper_case_globals, reason = "the constant matches the relationship field")]
-                #vis const #ident: &'static ::laravel::api::query::Include<Self> = &::laravel::api::query::Include {
-                    name: #name,
-                    load: |base, condition| ::laravel::api::query::__with_bounded(base, #model::#ident, condition, #rows),
-                    exceeded_limit: #exceeded_limit,
-                };
-            }));
+                #vis const #ident: &'static ::laravel::api::Include<Self> = &::laravel::api::Include::<Self>::__new(
+                    #name,
+                    |base, condition| ::laravel::api::__private::__with_bounded(base, #model::#ident, condition, #rows),
+                    #exceeded_limit,
+                );
+            },
+        ));
         self.fields.push(quote!(#ident: requested(#name).then(|| #project)));
         field.ty = parse_quote!(::core::option::Option<#ty>);
         field
@@ -237,8 +245,8 @@ impl Projection {
 
                 const FILTERS: &'static [&'static str] = &[#(#filters),*];
                 const SORTS: &'static [&'static str] = &[#(#sorts),*];
-                const INCLUDES: &'static [&'static str] = &[#(#includes.name),*];
-                const __RELATIONS: &'static [&'static ::laravel::api::query::Include<Self>] = &[#(#includes),*];
+                const INCLUDES: &'static [&'static str] = &[#(#includes.name()),*];
+                const __RELATIONS: &'static [&'static ::laravel::api::Include<Self>] = &[#(#includes),*];
 
                 fn __filter(name: &str, value: ::laravel::validation::InputValue) -> Option<::laravel::db::Condition> {
                     match name {

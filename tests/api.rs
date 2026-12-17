@@ -71,7 +71,7 @@ mod projects {
     }
 
     #[laravel::endpoint]
-    pub async fn destroy() -> NoContent {
+    pub async fn destroy(_id: laravel::http::RequestId) -> NoContent {
         NoContent
     }
 }
@@ -182,16 +182,25 @@ async fn optional_paths_and_credentials_describe_each_client_choice() {
         Json(json!(0))
     }
 
+    #[laravel::endpoint(response(200, laravel::pagination::Paginator<u32>, "Paged visits"))]
+    async fn paged_visits() -> laravel::http::Response {
+        Json(json!({})).into_response()
+    }
+
     let app = application(|route| {
         route
             .get("/visits/{month?}", visits)
             .middleware(Authenticate::via::<Tokens>().or_session().optional());
+        route.get("/visits-paged", paged_visits);
     });
     let spec = app.scope(async || document()).await.unwrap();
     let monthly = &spec["paths"]["/v2/visits/{month}"]["get"];
     let all = &spec["paths"]["/v2/visits"]["get"];
+    let paged = &spec["paths"]["/v2/visits-paged"]["get"];
+    assert_eq!(paged["parameters"][0]["name"], "page");
+    assert_eq!(paged["parameters"][0]["schema"]["default"], 1);
     assert_eq!(monthly["parameters"][0]["required"], true);
-    assert_eq!(all["parameters"], json!([]));
+    assert!(all.get("parameters").is_none());
     assert_ne!(monthly["operationId"], all["operationId"]);
     assert_eq!(all["security"], json!([{"apiToken": []}, {"session": []}, {}]));
     assert!(all["responses"].get("401").is_none());

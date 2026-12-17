@@ -20,7 +20,7 @@ pub enum Status {
 pub struct Project {
     pub id: u64,
     pub team_id: i64,
-    pub owner_id: Option<i64>,
+    pub owner_id: Option<u64>,
     pub display_name: String,
     pub status: Status,
     #[belongs_to]
@@ -31,7 +31,7 @@ pub struct Project {
 
 #[model]
 pub struct Owner {
-    pub id: i64,
+    pub id: u64,
     pub name: String,
     pub email: String,
 }
@@ -69,6 +69,8 @@ struct ProjectSummary {
 struct ProjectResource {
     #[filterable]
     id: u64,
+    #[filterable]
+    owner_id: Option<u64>,
     #[sortable]
     #[filterable]
     display_name: String,
@@ -167,7 +169,12 @@ async fn filters_and_route_keys_respect_the_database_integer_range(app: Applicat
         let spec = document()?;
         let filters = spec["paths"]["/projects"]["get"]["parameters"].as_array().unwrap();
         let id = filters.iter().find(|p| p["name"] == "filter[id]").unwrap();
+        let owner_id = filters.iter().find(|p| p["name"] == "filter[ownerId]").unwrap();
         assert_eq!(id["schema"]["maximum"], maximum);
+        assert_eq!(
+            owner_id["schema"],
+            json!({"type": "integer", "minimum": 0, "maximum": maximum})
+        );
         assert_eq!(
             spec["paths"]["/projects/{project}"]["get"]["parameters"][0]["schema"]["maximum"],
             maximum
@@ -195,11 +202,16 @@ async fn scoped_pages_load_only_requested_fields_and_keep_filters_in_links(app: 
         let path = "/projects?filter%5Bstatus%5D=active&sort=-displayName&include=owner,bills";
         let (page, sql) = statements(async || Ok(app.get(path).await.assert_ok().json())).await?;
         assert_eq!(sql.len(), 4, "count, page, owners and invoices: {sql:#?}");
+        assert!(
+            !sql[2].to_ascii_lowercase().contains("row_number"),
+            "single-record includes must not wrap in row_number(): {}",
+            sql[2]
+        );
         assert_eq!(page["total"], 3);
         assert_eq!(page["last_page"], 2);
         assert_eq!(page["data"], json!([
-            {"id": 1, "displayName": "Zephyr", "status": "active", "owner": {"name": "Sam"}, "bills": [{"id": 1}, {"id": 5}]},
-            {"id": 2, "displayName": "Zephyr", "status": "active", "owner": null, "bills": []}
+            {"id": 1, "ownerId": 7, "displayName": "Zephyr", "status": "active", "owner": {"name": "Sam"}, "bills": [{"id": 1}, {"id": 5}]},
+            {"id": 2, "ownerId": null, "displayName": "Zephyr", "status": "active", "owner": null, "bills": []}
         ]));
 
         let next = page["next_page_url"].as_str().unwrap();
@@ -208,16 +220,16 @@ async fn scoped_pages_load_only_requested_fields_and_keep_filters_in_links(app: 
         assert_eq!(page["current_page"], 2);
         assert_eq!(page["total"], 3);
         assert_eq!(page["data"], json!([
-            {"id": 3, "displayName": "Atlas", "status": "active", "owner": {"name": "Sam"}, "bills": [{"id": 7}]}
+            {"id": 3, "ownerId": 7, "displayName": "Atlas", "status": "active", "owner": {"name": "Sam"}, "bills": [{"id": 7}]}
         ]));
 
         let page = app.get("/projects?filter[status]=active&sort=displayName").await.assert_ok().json();
         assert_eq!(page["data"][0]["id"], 3);
         app.get("/preview?filter[id]=1&filter[displayName]=Zephyr").await.assert_ok().assert_exact_json(json!([
-            {"id": 1, "displayName": "Zephyr", "status": "active"}
+            {"id": 1, "ownerId": 7, "displayName": "Zephyr", "status": "active"}
         ]));
         app.get("/preview?filter[id]=1&include=owner").await.assert_ok().assert_exact_json(json!([
-            {"id": 1, "displayName": "Zephyr", "status": "active", "owner": null}
+            {"id": 1, "ownerId": 7, "displayName": "Zephyr", "status": "active", "owner": null}
         ]));
         app.get("/preview?filter[id]=1&filter[displayName]=Atlas").await.assert_ok().assert_exact_json(json!([]));
 
@@ -265,7 +277,7 @@ async fn nullable_includes_distinguish_omitted_absent_and_present() -> laravel::
         assert!(plain.invoices.is_none());
         assert_eq!(
             json!(plain),
-            json!({"id": 1, "displayName": "Zephyr", "status": "active"})
+            json!({"id": 1, "ownerId": 7, "displayName": "Zephyr", "status": "active"})
         );
 
         let mut parts = axum::http::Request::get("/projects?include=owner")
@@ -363,7 +375,7 @@ async fn the_reference_uses_the_public_names_for_queries_and_paginated_results()
             .unwrap()
     };
     let schema = resolve(&page["properties"]["data"]["items"]);
-    assert_eq!(schema["required"], json!(["id", "displayName", "status"]));
+    assert_eq!(schema["required"], json!(["id", "ownerId", "displayName", "status"]));
     assert_eq!(schema["properties"]["owner"]["anyOf"][1], json!({"type": "null"}));
     assert_eq!(schema["properties"]["bills"]["type"], "array");
     assert_eq!(schema["properties"]["bills"]["maxItems"], 2);
@@ -375,6 +387,50 @@ async fn the_reference_uses_the_public_names_for_queries_and_paginated_results()
     assert!(show["responses"].get("404").is_some());
     let project = resolve(&show["responses"]["200"]["content"]["application/json"]["schema"]);
     assert!(project["properties"].get("bills").is_none());
+
+    #[model]
+    pub struct Category {
+        pub id: i64,
+        pub parent_id: Option<i64>,
+        #[has_many(foreign_key = "parent_id")]
+        pub children: HasMany<Category>,
+    }
+
+    #[laravel::resource(model = Category)]
+    struct CategoryResource {
+        id: i64,
+        #[include]
+        children: Vec<CategoryResource>,
+    }
+
+    #[laravel::endpoint]
+    async fn categories(_query: ApiQuery<CategoryResource>) -> Json<Vec<CategoryResource>> {
+        Json(Vec::new())
+    }
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/categories", categories);
+            });
+        })
+        .create();
+    let spec = app.scope(async || document()).await?;
+    let item_ref = spec["paths"]["/categories"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+        ["items"]["$ref"]
+        .as_str()
+        .unwrap();
+    assert_eq!(item_ref, "#/components/schemas/CategoryResourceWithIncludes");
+    assert_eq!(
+        spec["components"]["schemas"]["CategoryResourceWithIncludes"]["properties"]["children"]["items"]["$ref"],
+        "#/components/schemas/CategoryResource"
+    );
+    assert!(
+        spec["components"]["schemas"]["CategoryResource"]["properties"]
+            .get("children")
+            .is_none()
+    );
 
     Ok(())
 }

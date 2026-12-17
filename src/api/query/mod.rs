@@ -8,8 +8,6 @@ use crate::db::{Builder, Condition, Order};
 use crate::model::Model;
 use crate::pagination::Paginator;
 use crate::validation::InputValue;
-#[doc(hidden)]
-pub use laravel_database::model::__with_bounded;
 
 /// A model's public fields and the queries its resource accepts.
 ///
@@ -42,14 +40,30 @@ pub trait Resource: From<Self::Model> + 'static {
 }
 
 /// A relationship declared by `#[include]`, such as `ProjectResource::invoices`.
-#[doc(hidden)]
 pub struct Include<R: Resource> {
-    pub name: &'static str,
-    pub load: Load<R::Model>,
-    pub exceeded_limit: fn(&R::Model) -> Option<u32>,
+    pub(super) name: &'static str,
+    load: Load<R::Model>,
+    exceeded_limit: fn(&R::Model) -> Option<u32>,
 }
 
 type Load<M> = fn(Builder<M>, Option<Condition>) -> Builder<M>;
+
+impl<R: Resource> Include<R> {
+    #[doc(hidden)]
+    pub const fn __new(name: &'static str, load: Load<R::Model>, exceeded_limit: fn(&R::Model) -> Option<u32>) -> Self {
+        Self {
+            name,
+            load,
+            exceeded_limit,
+        }
+    }
+
+    /// The public name of this relationship in `include=...` query parameters.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+}
 
 impl<R: Resource> fmt::Debug for Include<R> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -134,6 +148,7 @@ struct Requested<R: Resource> {
 impl<R: Resource> ApiQuery<R> {
     /// Whether the client requested this relationship. Check permissions here before
     /// applying the query. `#[include]` does not authorize the request.
+    #[must_use]
     pub fn includes(&self, relation: &Include<R>) -> bool {
         self.includes.iter().any(|item| item.relation.name == relation.name)
     }

@@ -6,18 +6,36 @@ mod input;
 mod operation;
 mod output;
 #[cfg(feature = "database")]
-pub mod query;
+mod query;
 mod schema;
 mod security;
 
 #[cfg(feature = "database")]
-pub use query::{ApiQuery, ApplyQuery, Resource, ResourceQuery};
+pub use query::{ApiQuery, ApplyQuery, Include, Resource, ResourceQuery};
 pub use schema::{ApiSchema, Contract, Schemas};
 
 #[doc(hidden)]
 pub mod __private {
+    use super::operation::Operation;
     pub use super::schema::{Field, UnknownField, define};
+    use crate::Result;
+    use crate::routing::{HandlerId, RouteHandler};
+    #[cfg(feature = "database")]
+    pub use laravel_database::model::__with_bounded;
     pub use serde_json::{Value, json};
+
+    #[derive(Debug)]
+    pub struct __Endpoint {
+        pub handler: fn() -> HandlerId,
+        pub docs: &'static [&'static str],
+        pub describe: fn(&mut Operation<'_>) -> Result<()>,
+    }
+
+    inventory::collect!(__Endpoint);
+
+    pub fn __handler<H: RouteHandler<T>, T>(handler: H) -> HandlerId {
+        HandlerId::of(handler)
+    }
 }
 
 use std::collections::{HashMap, HashSet};
@@ -25,27 +43,13 @@ use std::fmt::Write as _;
 
 use serde_json::{Value, json};
 
+use self::__private::__Endpoint;
 use self::operation::Operation;
 use self::security::Security;
 use crate::context::{Context, Internals};
-use crate::routing::{HandlerId, RouteHandler, RouteInfo, RouteInfoInternals, RouteTable};
+use crate::routing::{RouteInfo, RouteInfoInternals, RouteTable};
 use crate::str::Str;
 use crate::{Error, Result};
-
-#[doc(hidden)]
-#[derive(Debug)]
-pub struct __Endpoint {
-    pub handler: fn() -> HandlerId,
-    pub docs: &'static [&'static str],
-    pub describe: fn(&mut Operation<'_>) -> Result<()>,
-}
-
-inventory::collect!(__Endpoint);
-
-#[doc(hidden)]
-pub fn __handler<H: RouteHandler<T>, T>(handler: H) -> HandlerId {
-    HandlerId::of(handler)
-}
 
 /// Build the current application's OpenAPI 3.1 document. Only registered routes whose
 /// handler has `#[laravel::endpoint]` appear in the document.
@@ -121,6 +125,11 @@ impl Document {
                 let name = segment.trim_matches(['{', '}']);
                 if let Some(params) = spec["parameters"].as_array_mut() {
                     params.retain(|p| p["in"] != "path" || p["name"] != name);
+                    if params.is_empty()
+                        && let Some(object) = spec.as_object_mut()
+                    {
+                        object.remove("parameters");
+                    }
                 }
                 path = if prefix.is_empty() { "/" } else { prefix };
             }

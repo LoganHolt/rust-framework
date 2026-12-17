@@ -62,11 +62,10 @@ impl Constraints {
                 self.keyword("maximum", max);
             }
             ("each", _) => {
-                let mut items = Self::default();
+                let items = self.items.get_or_insert_with(Default::default);
                 for rule in args {
                     items.rule(rule);
                 }
-                self.items = Some(Box::new(items));
             }
             (_, [value]) => {
                 let keyword = match name.as_str() {
@@ -98,8 +97,13 @@ impl Constraints {
         let mut tokens = TokenStream::new();
         if self.non_null {
             tokens.extend(quote! {
-                if __schema["type"] == "string" {
-                    __schema["minLength"] = __api::json!(1);
+                match __schema["type"].as_str() {
+                    Some("string") => __schema["minLength"] = __api::json!(1),
+                    Some("array") => __schema["minItems"] = __api::json!(1),
+                    Some("object") if __schema.get("additionalProperties").is_some() => {
+                        __schema["minProperties"] = __api::json!(1);
+                    }
+                    _ => {}
                 }
             });
         }

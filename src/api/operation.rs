@@ -75,6 +75,9 @@ impl<'a> Operation<'a> {
     }
 
     pub fn json<T: ApiSchema>(&mut self, status: u16, description: &str) -> Result<()> {
+        if T::PAGINATED && (200..300).contains(&status) && !self.query.contains_key("page") {
+            self.parameter("page", false, json!({"type": "integer", "minimum": 1, "default": 1}))?;
+        }
         let schema = self.schemas.output::<T>()?;
         self.responses.insert(
             status.to_string(),
