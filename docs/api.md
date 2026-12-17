@@ -59,9 +59,9 @@ To try your endpoint, start your application as usual. Then, in another terminal
 cargo run -- api:docs
 ```
 
-The `api:docs` command runs a separate server on your computer and requires `APP_ENV=local`. It doesn't add a documentation route to your application. When you change an endpoint, restart the command to see the new reference.
+The `api:docs` command runs a separate local server (requiring `APP_ENV=local`) rather than adding a documentation route to your application, so restart the command whenever you change an endpoint to see the updated reference.
 
-Laravel uses the first paragraph of the handler's doc comment as the page title and the remaining paragraphs as the description. The route supplies the method and URL. The return type, `Json<Vec<String>>`, tells clients to expect an array of strings.
+Laravel uses the first paragraph of the handler's doc comment as the page title and the remaining paragraphs as the description, while the route supplies the HTTP method and URL and the return type (`Json<Vec<String>>`) tells clients to expect an array of strings.
 
 The `#[laravel::endpoint]` attribute only adds a handler's routes to the documentation. You may leave it off routes you don't want to publish. To prevent a client from calling a route, use [authentication](#authenticating-requests) and [authorization](authorization.md).
 
@@ -163,9 +163,20 @@ If the client sends malformed JSON, Laravel returns a `400` response. If the JSO
 <a name="authenticating-requests"></a>
 ## Authenticating requests
 
-To accept API tokens, define a [request guard](authentication.md#request-guards). For example, if you use the `ApiTokens` guard from the authentication guide, add `#[laravel::security(bearer)]` above its `impl RequestGuard for ApiTokens` block. This tells the API explorer to send the token in the `Authorization` header as a bearer token. For a guard that reads an API key from a custom header, use `#[laravel::security(api_key, header = "X-API-Key")]` instead.
+To accept API tokens, define a [request guard](authentication.md#request-guards) and annotate its `RequestGuard` implementation with `#[laravel::security(bearer)]` so the API explorer sends the token in the `Authorization` header:
 
-The attribute describes how to send a credential. To **require** the credential, attach the guard to the routes. Here, all three project handlers in `src/http/handlers/projects.rs` receive the user that `ApiTokens` finds:
+```rust
+use laravel::auth::RequestGuard;
+
+#[laravel::security(bearer)]
+impl RequestGuard for ApiTokens {
+    // ...
+}
+```
+
+If your guard reads an API key from a custom header instead, use `#[laravel::security(api_key, header = "X-API-Key")]`.
+
+The attribute only describes how clients send a credential; to require it on your routes, attach the guard with `Authenticate::via`. Here, all three project handlers in `src/http/handlers/projects.rs` receive the user that `ApiTokens` finds:
 
 ```rust
 use laravel::auth::Authenticate;
@@ -183,7 +194,7 @@ pub fn routes(route: &mut Router) {
 }
 ```
 
-When a client omits the bearer token or sends an invalid one, `Authenticate` returns a `401` response. If you accept [more than one guard](authentication.md#fallback-guards), describe each one. Laravel lists them as alternatives in the reference. When you use `.optional()`, remember that a handler asking for `Authenticated<User>` still requires a user.
+When a client omits the bearer token or sends an invalid one, `Authenticate` returns a `401` response. If you accept [more than one guard](authentication.md#fallback-guards), annotate each one and Laravel will list them as alternatives in the reference. When you use `.optional()`, remember that a handler asking for `Authenticated<User>` still requires a user.
 
 <a name="listing-resources"></a>
 ## Listing resources
@@ -235,7 +246,7 @@ Now a client can request the second page of active projects, in reverse alphabet
 GET /api/projects?filter[status]=active&sort=-name&page=2
 ```
 
-Each filter looks for an exact match. To sort in ascending order, omit the `-` before `name`. A client may sort by one field at a time. The project's key breaks ties when two projects have the same name. An unknown filter or sort field results in a `400` response.
+Each filter looks for an exact match, and clients may sort by one field at a time (omitting the leading `-` for ascending order). The model's primary key breaks ties, and sending an unknown filter or sort field returns a `400` response.
 
 The [paginator](pagination.md#converting-results-to-json) includes the matching resources under `data`, alongside the total number of matches and links to the other pages. You may also call `simple_paginate` to return a `SimplePaginator<ProjectResource>` without a total count, or `cursor_paginate` to return a `CursorPaginator<ProjectResource>` that uses a `cursor` query parameter instead of `page`. For a short list that doesn't need pagination, call `get()` instead and return `Json<Vec<ProjectResource>>`. When you only need the first matching resource, call `first()` or `first_or_fail()`.
 
@@ -278,7 +289,7 @@ When a client requests `/api/projects?include=invoices`, Laravel eager loads the
 
 A project with no invoices has an empty `invoices` array. If the client doesn't request invoices, Laravel omits the field altogether, even if you loaded the invoices for some other reason. For a single related record, use its resource type instead of a `Vec`. If the relationship is nullable, use `Option<OwnerResource>` so a requested but missing owner appears as `null`.
 
-Clients may request several direct relationships by separating their names with commas, as in `?include=owner,invoices` when both fields allow it. List each relationship only once.
+Clients may request several direct relationships by separating their names with commas, such as `?include=owner,invoices`, when both fields allow it.
 
 By default, Laravel allows up to 100 invoices per project. You may set a smaller limit with `#[include(limit = 10)]`. If any project on the page exceeds the limit, Laravel returns a `400` response for the whole page rather than sending a partial list. For a long invoice history, give invoices their own paginated route.
 
@@ -337,7 +348,7 @@ pub async fn index(
 }
 ```
 
-The `filter` limits the projects to the user's team. The constraint applies only to the invoices Laravel loads for those projects. A project with only draft invoices still appears in the list, and its `invoices` array is empty when requested.
+While `filter` limits which projects appear in the response, `constrain` applies only to the invoices Laravel loads for those projects, so a project with only draft invoices still appears with an empty `invoices` array when requested.
 
 The `#[include]` attribute doesn't check permissions. If another endpoint accepts `ApiQuery` or `ApiIncludes` for the same resource, call `includes` and `constrain` there too, or use a resource without the `invoices` field.
 
@@ -358,11 +369,21 @@ To document a decision your handler makes, add a `response` to the attribute. Fo
     id = "createProject",
     tag = "Projects",
     example = json!({ "name": "Atlas" }),
-    response(409, ProjectConflict, "The team already has a project by that name."),
+    response(
+        409,
+        ProjectConflict,
+        "The team already has a project by that name.",
+    ),
 )]
+pub async fn store(
+    Authenticated(user): Authenticated<User>,
+    Valid(input): Valid<NewProject>,
+) -> laravel::Result<Created<ProjectResource>> {
+    // ...
+}
 ```
 
-You may omit the response type to supply a description alone. If you build a response by hand or return `Json<Value>`, specify the successful response too, as in `response(200, ProjectResource, "The requested project.")`. An explicit success response replaces the one Laravel would infer. These descriptions don't change what your handler returns.
+You may omit the response type to supply a description alone. If you build a response by hand or return `Json<Value>`, specify the successful response too, as in `response(200, ProjectResource, "The requested project.")`. An explicit success response replaces the response Laravel would infer from your handler's return type, and these descriptions never change what your handler actually returns.
 
 When you add an `example`, Laravel checks it against the handler's request body type during export. If you rename a field or change its type without updating the example, `api:export` fails rather than publishing a stale example.
 
@@ -384,9 +405,7 @@ pub enum Status {
 }
 ```
 
-An input and a response may have different shapes even when they share a Rust type. For example, a field with a default may be omitted from the request but always appear in a response. Laravel describes each direction separately. Rules that depend on the current user or a database lookup still run when a request arrives. Explain those requirements in the field's doc comment.
-
-When an input expects an integer, send a JSON number without a decimal point, such as `3`. JSON Schema considers `3.0` an integer too, but Laravel rejects it when validating an integer field.
+An input and a response may have different shapes even when they share a Rust type. For example, a field with a default may be omitted from the request but always appear in a response, so Laravel describes each direction separately. Rules that depend on the current user or a database lookup still run when a request arrives; explain those requirements in the field's doc comment.
 
 <a name="exporting-an-openapi-document"></a>
 ### Exporting an OpenAPI document
@@ -399,7 +418,7 @@ API_VERSION=1.0.0
 API_SERVER=https://sandbox.example.com
 ```
 
-The server URL shouldn't include the `/api` prefix. The routes already include it. To generate an OpenAPI 3.1 document, run the following command from your application directory:
+Omit the `/api` prefix from `API_SERVER` because your routes already include it. To generate an OpenAPI 3.1 document, run the following command from your application directory:
 
 ```shell
 cargo run -- api:export --output docs/openapi.json

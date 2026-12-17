@@ -508,7 +508,7 @@ API clients, such as mobile apps or other servers, typically authenticate each r
 
 Store a hash of each API token rather than the plaintext token so a database leak does not expose live credentials. Suppose your `users` table has an `api_token` column holding a SHA-256 hash computed with the [`sha2`](https://docs.rs/sha2) and [`hex`](https://docs.rs/hex) crates, installed with `cargo add sha2 hex`.
 
-This guard, in `src/http/guards.rs`, reads a bearer token from the `Authorization` header. The `#[laravel::security]` attribute tells clients of your published API how to send the token. The guard still checks it:
+This guard, in `src/http/guards.rs`, reads a bearer token from the `Authorization` header. The `#[laravel::security]` attribute describes how clients should send the token in your [published API reference](api.md#authenticating-requests), while the guard itself still validates it:
 
 ```rust
 use laravel::auth::RequestGuard;
