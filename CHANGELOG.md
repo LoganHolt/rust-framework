@@ -12,6 +12,10 @@ Before reusing a database connection, Laravel now pings it if it has been idle f
 
 Laravel now retries reads and writes once on a new connection if the database connection drops. Remove calls to `retry_on_lost_connection()`. Laravel skips the retry for cursors and queries inside transactions. If the database committed a write before the connection dropped, the retry can apply it twice.
 
+### Fixed
+
+* Scoped futures and panic-catching wrappers now keep large futures off the stack in debug builds, preventing stack overflows on 2 MiB worker and test threads when running scheduled tasks, nested `Context::scope` calls, or synchronous queue jobs.
+
 ## [v0.4.0](https://github.com/laravel/rust-framework/compare/v0.3.0...v0.4.0) - 2026-12-16
 
 ### Unique jobs

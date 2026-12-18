@@ -543,6 +543,7 @@ impl Context {
     /// # }
     /// ```
     pub fn scope<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
+        let future = Box::pin(future);
         #[cfg(feature = "database")]
         return crate::db::defaults::scope(
             self.database_defaults.clone(),
