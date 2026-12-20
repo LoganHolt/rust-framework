@@ -41,7 +41,7 @@
 <a name="introduction"></a>
 ## Introduction
 
-Almost every modern web application interacts with a database. Laravel supports PostgreSQL, MySQL, MariaDB, SQLite, and [SurrealDB](#surrealdb), whether you are working with raw queries via `db::query!`, the fluent [query builder](queries.md), or [models](models.md).
+Almost every modern web application interacts with a database. Laravel provides first-party support for PostgreSQL, MySQL, MariaDB, and SQLite, whether you are working with raw SQL via `db::query!`, the fluent [query builder](queries.md), or [models](models.md). Enable [SurrealDB](#surrealdb) to use the same APIs with SurrealQL.
 
 Most of your application's queries will go through models and the query builder. This guide walks through configuring your database connections, working with transactions and read replicas, and writing raw SQL when a query is clearest in SQL itself. To create and modify tables, see [migrations](migrations.md).
 
@@ -397,7 +397,7 @@ fn database(env: &Env) -> Database {
 }
 ```
 
-The provider only runs when a connection opens. A server may allow an existing session to keep working after its password expires, or reject it when its token expires. The connection's `max_lifetime`, 30 minutes by default, still replaces connections as usual, and each replacement asks for a new password. The provider runs within the connection's `acquire_timeout`, and when it returns an error, acquiring the connection fails with that error. Each reader and writer host gets its own request, so a token that's signed for one host isn't used for another. Schema dumps and loads pass the provider's password to `pg_dump`, `psql`, `mysqldump`, and `mysql` as well. SQLite connections don't have a password and refuse a provider.
+The provider only runs when a connection opens. With an RDS IAM token, a connection that has logged in keeps working after its password expires. SurrealDB can also expire an active session. In that case, the next connection asks the provider for a fresh credential. The connection's `max_lifetime`, 30 minutes by default, still replaces connections as usual, and each replacement asks for a new password. The provider runs within the connection's `acquire_timeout`, and when it returns an error, acquiring the connection fails with that error. Each reader and writer host gets its own request, so a token that's signed for one host isn't used for another. Schema dumps and loads pass the provider's password to `pg_dump`, `psql`, `mysqldump`, and `mysql` as well. SQLite connections don't have a password and refuse a provider.
 
 For RDS and Aurora IAM authentication, sign tokens inside the provider (for example with `aws-sdk-rds`), leave the password out of `DATABASE_URL`, and require TLS:
 
@@ -657,7 +657,7 @@ impl Decode for UserTimeZone {
 <a name="typed-and-bulk-returning-writes"></a>
 ### Returning inserted IDs and rows
 
-To retrieve the integer ID of a newly inserted row, call `insert_returning_id`. Include `RETURNING id` on PostgreSQL and SQLite or `RETURN VALUE id` on SurrealDB. On MySQL and MariaDB, omit the clause and Laravel reads the auto-increment ID.
+To retrieve the integer ID of a newly inserted row, call `insert_returning_id`. Include `RETURNING id` on PostgreSQL and SQLite or `RETURN VALUE id` on SurrealDB. On MySQL and MariaDB, omit the clause and Laravel automatically reads the auto-increment ID.
 
 ```rust
 use laravel::db;
@@ -956,7 +956,7 @@ pub async fn subscribe(
 }
 ```
 
-Laravel provides helpers to classify common database errors.
+Laravel provides helpers to classify common database errors across PostgreSQL, MySQL, MariaDB, SQLite, and SurrealDB.
 
 | Helper | Matches |
 | --- | --- |
@@ -967,9 +967,11 @@ Laravel provides helpers to classify common database errors.
 
 On SurrealDB, duplicate record IDs and unique index conflicts count as unique violations. A failed `ASSERT` counts as a check violation and `ON DELETE REJECT` counts as a foreign key violation. A required field that rejects `NONE` or `NULL` can report `db::ErrorKind::NotNullViolation`. Where SurrealDB 4.1 doesn't identify a specific constraint, Laravel recognizes the corresponding engine messages. Ambiguous errors keep `db::ErrorKind::Other`.
 
-On the SQL drivers, Laravel retries a query once on a new connection if the connection drops. This applies to both reads and writes, except for cursors and queries inside a transaction. Laravel never replays a SurrealQL query after a lost connection. A query that returns rows may already have written to the database.
+On the SQL drivers, if Laravel loses the connection while running a query, it reconnects and tries the query once more. This applies to both reads and writes, except for cursors and queries inside a transaction.
 
 If the database commits a write before the connection drops, the retry can apply it twice. For example, to prevent duplicate orders, give each order a unique reference and enforce it with a unique index.
+
+Laravel never replays a SurrealQL query after a lost connection. A query that returns rows may already have written to the database.
 
 <a name="transactions"></a>
 ## Transactions
@@ -1130,7 +1132,7 @@ if let Some(outcome) = observer.outcome() {
 <a name="managing-a-transaction-yourself"></a>
 ### Managing a transaction yourself
 
-`db::transaction` commits and rolls back for you, and it's the right choice for most code. When you need to decide yourself when to commit or roll back, call `db::begin`, or `begin` on a connection. On a driver that supports savepoints, you may call `begin` on a transaction to create one.
+`db::transaction` commits and rolls back for you, and it's the right choice for most code. When you need to decide yourself when to commit or roll back, call `db::begin`, or `begin` on a connection. On the SQL drivers, calling `begin` on a transaction creates a savepoint. SurrealDB rejects a nested `begin` and leaves the outer transaction open.
 
 ```rust
 use laravel::db;
@@ -1173,7 +1175,7 @@ let totals = db::query!(
 .await?;
 ```
 
-`db::default_connection()` returns the default connection. Connection handles are cheap to clone and do not open a pool until the first query runs. Laravel sends raw queries to the database as written. If your application enables SurrealDB alongside the SQL drivers, handle its dialect when matching on `connection.driver()`. For example, you can ask the connection itself for the server version on SurrealDB.
+`db::default_connection()` returns the default connection. Connection handles are cheap to clone and do not open a pool until the first query runs. Because Laravel does not translate raw SQL across database engines, you can match on `connection.driver()` when writing database-specific SQL. If you enable SurrealDB, include its dialect in the match. For example, you can ask the connection itself for the server version on SurrealDB.
 
 ```rust
 use laravel::db::{self, Driver};

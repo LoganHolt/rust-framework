@@ -745,7 +745,7 @@ app.post("/checkout")
 <a name="testing-the-database"></a>
 ## Testing the database
 
-Tests that create users or place orders need a migrated database isolated from other tests. Laravel isolates each test so that its data is discarded when the test finishes.
+Tests that create users or place orders need a migrated database isolated from other tests. On the SQL drivers, Laravel gives each test its own database copy and rolls back its writes when the test finishes. On SurrealDB, Laravel discards the test's in-memory store, including any writes you committed.
 
 <a name="refreshing-the-database"></a>
 ### Refreshing the database
@@ -771,7 +771,7 @@ The copies stay between test runs, so your tests don't wait for the migrations e
 touch src/app.rs && cargo test
 ```
 
-On the SQL drivers, each test runs in a transaction that Laravel rolls back. Keep these differences in mind.
+On the SQL drivers, each test runs in a transaction that's never committed, so its changes disappear when the test ends. Keep these differences in mind.
 
 - Auto-increment IDs keep counting from one test to the next, because a rollback doesn't reset them. Assert the IDs that your application returns, not fixed ones like `1`.
 - Create tables in migrations, not in tests. On MySQL, a statement like `CREATE TABLE` commits the transaction.

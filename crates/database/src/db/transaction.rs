@@ -29,7 +29,8 @@ pub(super) enum State {
     Running(&'static Location<'static>),
     /// The driver must confirm the transaction is still open before the next command.
     NeedsVerification,
-    /// No further statements may run before rolling back this transaction or savepoint.
+    /// PostgreSQL rejects further statements until we roll back the transaction or savepoint.
+    /// On SurrealDB, the whole transaction must roll back because there are no savepoints.
     Aborted(Error),
     /// The server's transaction state is unknown, so the connection must be discarded.
     Uncertain(Uncertainty),
@@ -278,6 +279,7 @@ impl<'c> Transaction<'c> {
 
     /// Begin a savepoint inside this transaction. Committing the savepoint releases it, and its writes
     /// commit with the outer transaction. Rolling it back undoes only its own writes.
+    /// SurrealDB has no savepoints. Calling `begin` returns an error and leaves this transaction open.
     ///
     /// # Errors
     ///

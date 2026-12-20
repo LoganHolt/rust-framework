@@ -33,7 +33,7 @@
 
 Most database interactions come down to reading and writing rows: listing recent posts, counting orders, or archiving inactive records. The query builder lets you build these queries fluently in Rust and decode typed rows back.
 
-Laravel generates SQL or [SurrealQL](database.md#surrealql) for your active database driver, binds values as parameters, and runs the query on PostgreSQL, MySQL, MariaDB, SQLite, or SurrealDB using the same connections, read replicas, and transactions as [raw queries](database.md#raw-queries). Because [models](models.md) build on the query builder, the reads, updates, and deletes on this page apply to model queries as well.
+Laravel generates SQL or [SurrealQL](database.md#surrealql) for your active database driver, binds all values as parameters, and runs the query on PostgreSQL, MySQL, MariaDB, SQLite, or SurrealDB using the same connections, read replicas, and transactions as [raw queries](database.md#raw-queries). Because [models](models.md) build on the query builder, the reads, updates, and deletes on this page apply to model queries as well.
 
 You may use `db::table` to begin a query for a table. It returns a fluent query builder, allowing you to chain constraints onto the query before retrieving the results with `get`. For example, this handler lists the ten most recent active users:
 
@@ -491,7 +491,9 @@ let search = db::search(["title", "body"], "query builder");
 let articles = db::table("articles").filter(search.clone()).order_by(search).limit(10);
 ```
 
-The columns need a full-text index on exactly the searched columns. Create it in a migration with [`table.full_text`](schema.md#creating-indexes), for example `table.full_text(["title", "body"])`.
+On PostgreSQL, MySQL, and MariaDB, the columns need a full-text index on exactly the searched columns. Create it in a migration with [`table.full_text`](schema.md#creating-indexes), for example `table.full_text(["title", "body"])`.
+
+On SurrealDB, create one index per column with `table.full_text("title")` and `table.full_text("body")`. A row matches if either column matches. Laravel adds the two relevance scores. Choose the language when you define each index. Setting it on the query returns an error.
 
 You can customize how the database parses search terms by chaining a variety of methods on `db::search`:
 
@@ -514,7 +516,7 @@ let articles = db::table("articles")
 | `language(name)` | PostgreSQL | Set the text search configuration (`english` by default) |
 | `boolean()` | MySQL, MariaDB | Boolean mode: `+` before a required word, `-` before an excluded one, and `*` after a prefix |
 | `expanded()` | MySQL, MariaDB | Expand the search with words from the best matches |
-| `relevance()` | PostgreSQL, MySQL, MariaDB | Return the relevance score as an expression you may select |
+| `relevance()` | PostgreSQL, MySQL, MariaDB, SurrealDB | Return the relevance score as an expression you may select |
 
 A query that uses another database's method fails when it runs. PostgreSQL stems words, so "running" finds "run". MySQL doesn't, so search for `run*` with `boolean()` to match word beginnings.
 

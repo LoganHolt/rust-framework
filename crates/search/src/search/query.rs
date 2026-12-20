@@ -660,6 +660,7 @@ impl<M: Searchable> Query<M> {
 /// hybrid search on the `database` engine, or an engine.
 enum Prepared<M> {
     Database(Box<Builder<M>>),
+    /// A hybrid search's text and semantic keys, fused by weight, best first.
     Fused(semantic::RankedKeys),
     Engine(Arc<dyn ErasedEngine>, Box<Search>),
 }

@@ -140,7 +140,7 @@ pub(crate) fn no_embedding_field(what: &str, model: &str) -> crate::Error {
 pub(crate) struct RankedKeys(pub(crate) Vec<Json>);
 
 impl RankedKeys {
-    /// The `limit` keys after `offset` and the total, even past the last page.
+    /// The `limit` fused keys after `offset` and the total number of fused keys, even past the last page.
     pub(crate) fn window(self, offset: u64, limit: Option<u64>) -> Hits {
         let total = self.0.len() as u64;
         let offset = usize::try_from(offset).unwrap_or(usize::MAX);
@@ -149,7 +149,8 @@ impl RankedKeys {
     }
 }
 
-/// Fuse the keys of the text and semantic matches by weighted reciprocal rank.
+/// Fuse the keys of the text and semantic matches by weighted reciprocal rank. Each entry in
+/// `rankings` gives a list of keys, best first, and how much that ranking counts.
 ///
 /// Each ranking gives the key at rank `r`, counting from 1, `weight / (60 + r)`, and the keys with
 /// the highest sums come first, with ties newest key first. Each ranking counts its first

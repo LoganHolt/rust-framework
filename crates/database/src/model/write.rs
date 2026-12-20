@@ -765,9 +765,11 @@ impl<M> FoundOrCreated<M> {
 }
 
 /// Inserts the row of `create`. When the insert violates a unique index, it returns the first row
-/// that `query` finds on the writer connection instead.
+/// that `query` finds on the writer connection instead. In a SurrealDB transaction the error
+/// must propagate so the caller can roll back.
 async fn insert_or_first<M: Model>(create: CreateBuilder<M>, query: Builder<M>) -> Result<FoundOrCreated<M>> {
     let connection = create.connection()?;
+    // A failed statement aborts a PostgreSQL transaction, so inside one the insert gets a savepoint...
     // SurrealDB has no savepoints, so a failed insert aborts the surrounding transaction...
     let nested = connection.in_transaction();
     let surreal = connection.driver().is_surrealdb();

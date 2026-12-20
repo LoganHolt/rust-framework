@@ -57,7 +57,8 @@ pub trait OrderInternals {
     fn column(&self) -> (Option<(&[String], &str)>, Direction);
 }
 
-/// Reads and runs the queries the framework builds for its stores.
+/// Reads a query's clauses without building SQL from it. Also runs the queries the framework
+/// builds for its stores.
 pub trait BuilderInternals {
     /// The conditions of the query's `where` clause, which it ANDs together.
     fn filters(&self) -> &[Condition];
@@ -70,12 +71,13 @@ pub trait BuilderInternals {
     fn driver(&self) -> Result<Driver>;
 
     /// Update matching rows and return the first updated row as `T`, or `None` when no row
-    /// matched. Supported by PostgreSQL, SQLite, and SurrealDB.
+    /// matched. Only PostgreSQL and SQLite support `UPDATE ... RETURNING`.
+    /// SurrealDB uses `RETURN` with the selected columns, or `RETURN AFTER` for the whole record.
     ///
     /// # Errors
     ///
-    /// Fails when the driver doesn't support `UPDATE ... RETURNING`, when the query fails, or when
-    /// the returned row doesn't map into `T`.
+    /// Fails when the driver can't return updated rows, when the query fails, or when the
+    /// returned row doesn't map into `T`.
     fn update_returning_first<T: FromRow>(&self, values: Values) -> impl Future<Output = Result<Option<T>>> + Send;
 
     /// Combine two rankings of `id` on the same connection by reciprocal rank, with the

@@ -1,5 +1,6 @@
-//! `schema:dump` writes a schema with the database's client or native driver.
-//! `migrate` loads it into a database that no migration has run on.
+//! `schema:dump` writes the database's schema to a file with the database's own command-line
+//! client. SurrealDB uses its native driver. `migrate` loads the file into a database that no
+//! migration has run on.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -59,8 +60,9 @@ impl fmt::Debug for SchemaDumps {
 }
 
 impl SchemaDumps {
-    /// Embedded files use the suffix `-schema.sql`, `-schema.dump` or `-schema.surql`.
-    /// A `.dump` file takes precedence over `.sql`. SurrealQL must stand alone.
+    /// The embedded files, named `<connection>-schema.sql`, `<connection>-schema.dump`, or
+    /// `<connection>-schema.surql`. A `.dump` file replaces the same connection's `.sql` file.
+    /// A SurrealQL dump must be the only dump for its connection.
     #[doc(hidden)]
     #[must_use]
     pub fn __new(files: &[(&'static str, &'static [u8])]) -> Self {
@@ -91,11 +93,13 @@ impl SchemaDumps {
         Self { dumps, conflicts }
     }
 
-    /// The connection's embedded dump, falling back to the `database/schema` directory.
+    /// The connection's embedded dump, or else `database/schema/<connection>-schema.dump`,
+    /// `<connection>-schema.sql`, or `<connection>-schema.surql` under the base path.
     ///
     /// # Errors
     ///
-    /// Returns an error for an unreadable file or conflicting SQL and SurrealQL dumps.
+    /// Returns an error when the file on disk can't be read, or the connection has both
+    /// SQL and SurrealQL dumps.
     pub fn for_connection(&self, connection: &str, base_path: &Path) -> Result<Option<SchemaFile>> {
         let conflict = || crate::error::fail(format!("both SQL and SurrealQL schema dumps exist for `{connection}`"));
         if self.conflicts.contains(connection) {
@@ -121,7 +125,8 @@ impl SchemaDumps {
     }
 }
 
-/// An SQL or SurrealQL schema, or a `pg_restore` archive.
+/// One schema dump. SQL files end in `.sql` and SurrealQL files in `.surql`. PostgreSQL
+/// uses `pg_restore` for other extensions, such as `.dump`.
 #[derive(Clone)]
 pub struct SchemaFile {
     /// Where the dump came from, for messages.

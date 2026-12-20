@@ -202,9 +202,10 @@ pub fn random() -> Expr {
 
 /// Search `columns` for `terms` with a full-text search, as a condition for `filter`.
 ///
-/// The columns need a full-text index. PostgreSQL, MySQL, MariaDB, and SurrealDB each have their
-/// own matching rules. A search fails on SQLite. Without an index, PostgreSQL reads every row and
-/// MySQL fails with error 1191. On SurrealDB, index each column separately.
+/// The columns need a full-text index. PostgreSQL, MySQL, and MariaDB run the search, each with
+/// its own index and matching rules, and a query with a search fails on SQLite. Without the index,
+/// PostgreSQL reads every row and MySQL fails with error 1191. On SurrealDB, index each column
+/// separately.
 ///
 /// Filtering by a search doesn't order the rows. To put the most relevant rows first, also pass
 /// the search to `order_by`.
@@ -236,8 +237,9 @@ pub struct Search {
     pub(crate) mode: SearchMode,
 }
 
-/// How a database reads search terms. PostgreSQL, MySQL, MariaDB, and SurrealDB support the
-/// default. Each of the other modes needs a particular driver.
+/// How a database reads search terms. The default runs on PostgreSQL, MySQL, MariaDB, and
+/// SurrealDB. Phrase and web searches require PostgreSQL. Boolean mode and query expansion
+/// require MySQL or MariaDB. A query with an unsupported mode fails.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SearchMode {
     Natural,
@@ -252,33 +254,35 @@ impl Search {
     /// words. The default is `english`.
     ///
     /// The name may contain only letters, digits, and `_`. MySQL ignores the configuration and
-    /// uses the full-text index's parser instead.
+    /// uses the full-text index's parser instead. On SurrealDB, setting the language on the
+    /// query fails. Choose the language when you define the full-text index.
     pub fn language(mut self, language: impl Into<String>) -> Self {
         self.language = Some(language.into());
         self
     }
 
     /// On PostgreSQL, match the terms as a phrase, with the words next to each other and in order.
-    /// The query fails on MySQL.
+    /// The query fails on MySQL, MariaDB, and SurrealDB.
     pub fn phrase(self) -> Self {
         self.mode(SearchMode::Phrase)
     }
 
     /// On PostgreSQL, read the terms as a web search engine does. Quotes mark a phrase, `or` joins
-    /// alternatives, and `-` before a word excludes it. The query fails on MySQL.
+    /// alternatives, and `-` before a word excludes it. The query fails on MySQL, MariaDB,
+    /// and SurrealDB.
     pub fn websearch(self) -> Self {
         self.mode(SearchMode::Websearch)
     }
 
     /// On MySQL, read the terms in boolean mode. A `+` before a word requires it, a `-` before a
     /// word excludes it, and a `*` after a word matches it as a prefix. The query fails on
-    /// PostgreSQL.
+    /// PostgreSQL and SurrealDB.
     pub fn boolean(self) -> Self {
         self.mode(SearchMode::Boolean)
     }
 
     /// On MySQL, run the search a second time with words added from the best matches, which finds
-    /// related rows. The query fails on PostgreSQL.
+    /// related rows. The query fails on PostgreSQL and SurrealDB.
     pub fn expanded(self) -> Self {
         self.mode(SearchMode::Expanded)
     }
@@ -288,7 +292,7 @@ impl Search {
     ///
     /// PostgreSQL computes the score with `ts_rank`, and MySQL with `match .. against`. Ordering
     /// by the search itself, as in `order_by(search)`, orders by this score with the most relevant
-    /// rows first.
+    /// rows first. SurrealDB adds the `search::score` values for the matching columns.
     ///
     /// ```
     /// use laravel::db;
@@ -1096,8 +1100,9 @@ impl Expr {
     ///
     /// The distance is 0 when the vectors point in the same direction, 1 when they're
     /// perpendicular, and up to 2 when they point in opposite directions. It works on PostgreSQL
-    /// with the pgvector extension, MariaDB 11.7 or later, and SurrealDB. Rows without a vector
-    /// have no distance, and ordering by the distance puts them last in both directions.
+    /// with the pgvector extension, MariaDB 11.7 or later, and SurrealDB. A NULL vector has no
+    /// distance, and ordering by the distance puts those rows last in both directions. The same
+    /// holds for an unset vector on SurrealDB.
     ///
     /// You may filter, order, and select with the distance as with any other expression:
     ///

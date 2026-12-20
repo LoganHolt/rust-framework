@@ -33,8 +33,8 @@ pub struct QueryInfo {
     pub connection: String,
     /// The connection's SQL dialect, which tells MariaDB from MySQL.
     pub driver: Driver,
-    /// The SQL with placeholders and without bound values. SurrealDB listeners
-    /// and query errors receive redacted text. Before-query guards see the original.
+    /// The SQL as sent, with placeholders and without bound values. For SurrealQL, before-query
+    /// guards see the original text, while listeners and query errors receive redacted text.
     pub sql: String,
     /// The bound values, in placeholder order.
     pub bindings: Vec<Binding>,

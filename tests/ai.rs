@@ -2069,7 +2069,7 @@ async fn custom_provider_driver_registered_via_app_ai_extend() {
 }
 
 // ---------------------------------------------------------------------------
-// 8. Database conversations
+// 8. Database conversations (SQLite and SurrealDB)
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "database-sqlite")]
@@ -4643,6 +4643,7 @@ async fn text_vector_query(url: &str) {
     app.scope(async || {
         let fake = ai::fake_embeddings();
 
+        // Ensure pgvector is installed on PostgreSQL and recreate the temporary test table...
         let connection = laravel::db::default_connection().unwrap();
         if connection.driver() == laravel::db::Driver::Postgres {
             connection.schema().ensure_vector_extension().await.unwrap();

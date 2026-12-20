@@ -119,9 +119,11 @@ pub use laravel_rust_database_macros::migrations;
 /// Compile a directory's schema dumps into the binary, returning [`SchemaDumps`].
 ///
 /// The path is relative to the crate's `Cargo.toml`. The macro embeds each
-/// `<connection>-schema.sql`, `<connection>-schema.surql` and `<connection>-schema.dump` file in the directory, which
-/// `schema:dump` writes, under its connection's name. When a connection has both, the `.dump`
-/// file wins. A missing or empty directory embeds no dumps. Register the dumps with
+/// `<connection>-schema.sql`, `<connection>-schema.dump`, and `<connection>-schema.surql`
+/// file that `schema:dump` writes in the directory, under its connection's name. When a
+/// connection has both `.sql` and `.dump` files, the `.dump` file wins. A `.surql` file must
+/// be the only dump for its connection. A missing or empty directory embeds no dumps.
+/// Register the dumps with
 /// [`ApplicationBuilder::with_schema`](crate::foundation::ApplicationBuilder::with_schema):
 ///
 /// ```ignore

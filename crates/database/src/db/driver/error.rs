@@ -76,8 +76,8 @@ impl From<std::io::Error> for DatabaseError {
 pub struct ServerError {
     /// The database's error message.
     pub message: String,
-    /// SQLSTATE (PostgreSQL, MySQL, MariaDB), extended numeric code (SQLite),
-    /// or structured error kind or conflict code (SurrealDB).
+    /// SQLSTATE (PostgreSQL, MySQL, MariaDB) or extended numeric code string (SQLite).
+    /// On SurrealDB, the structured error kind or conflict code.
     pub code: Option<String>,
     /// Numeric error number on MySQL and MariaDB.
     pub mysql_errno: Option<u16>,

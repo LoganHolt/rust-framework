@@ -76,8 +76,9 @@ impl DatabaseManager {
 
 impl Refresh {
     /// How the connection named `name` connects. Every connection runs in the test's transaction,
-    /// except an in-memory database, which each pool has its own of, so the test's queries and the
-    /// ones outside its transaction must share one connection.
+    /// except an in-memory database, which each pool has its own of. On SQLite, the test's queries
+    /// and the ones outside its transaction must share one connection. On SurrealDB, sessions
+    /// share the pool's in-memory store without sharing a transaction.
     pub(in crate::db) fn mode(&self, name: &str) -> Mode {
         if name != self.connection {
             return Mode::Test {
@@ -331,7 +332,8 @@ impl Slot {
 
 /// The database a connection's slots are numbered copies of.
 enum Database {
-    /// Each pool has an independent in-memory database, with no shared slot.
+    /// Each pool gets its own in-memory SQLite database or isolated SurrealDB store.
+    /// Neither needs a shared slot.
     #[cfg(any(feature = "database-sqlite", feature = "database-surrealdb"))]
     Memory,
     #[cfg(feature = "database-postgres")]

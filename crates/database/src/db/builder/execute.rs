@@ -1230,7 +1230,8 @@ impl<M> Builder<M> {
     }
 
     /// Update matching rows with `values` and return the first updated row as `T`, or `None` when
-    /// no row matched. PostgreSQL and SQLite use `RETURNING` and SurrealDB uses `RETURN`.
+    /// no row matched. Only PostgreSQL and SQLite support `UPDATE ... RETURNING`.
+    /// SurrealDB uses `RETURN` with the selected columns, or `RETURN AFTER` for the whole record.
     #[track_caller]
     pub(super) fn update_returning_first<T: FromRow>(
         &self,

@@ -103,7 +103,7 @@ pub use serde::Serialize as __Serialize;
 #[doc(hidden)]
 pub use serde::de::DeserializeOwned as __DeserializeOwned;
 
-/// The query dialect a connection uses.
+/// The SQL or SurrealQL dialect a connection uses.
 ///
 /// MySQL and MariaDB share a wire protocol, but each accepts statements the other rejects, so
 /// they're separate dialects. A `mariadb://` URL or

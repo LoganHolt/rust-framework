@@ -191,7 +191,8 @@ impl Connection {
     ///
     /// Queries on this connection that don't go through the transaction join it only while this task
     /// runs its [`scope`](Transaction::scope). Inside a transaction already open on this connection,
-    /// this method begins a savepoint, which commits with the outer transaction.
+    /// this method begins a savepoint, which commits with the outer transaction. SurrealDB
+    /// rejects a nested begin and leaves the outer transaction open.
     ///
     /// # Errors
     ///
@@ -313,7 +314,8 @@ impl Connection {
     }
 
     /// Start a raw SQL query with the backend's own placeholders, `$1` on PostgreSQL and `?` on MySQL
-    /// and SQLite. Bind a value for each with [`Query::bind`].
+    /// and SQLite. Bind a value for each with [`Query::bind`]. SurrealQL uses `$_p1`, `$_p2`,
+    /// and so on, or you can pass named parameters to `Query::bind_named`.
     ///
     /// The method that runs the query decides whether it reads from a replica or the writer. Wrap SQL
     /// built at run time in [`AssertSqlSafe`](super::AssertSqlSafe), and never build it from user
@@ -323,7 +325,8 @@ impl Connection {
         Query::new(Source::Connection(self.clone()), sql)
     }
 
-    /// Return the writer's version string, such as `8.4.3` on MySQL. Each call runs a query.
+    /// Return the writer's version string, such as `8.4.3` on MySQL. Each call runs a query
+    /// on SQL databases or asks the SurrealDB server for its version through the SDK.
     ///
     /// # Errors
     ///

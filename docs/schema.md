@@ -148,7 +148,7 @@ The schema builder provides methods for adding every common column type to your 
 | `enumeration(name, ["draft", "published"])` | Text restricted to the listed allowed values |
 | `set(name, values)` | A MySQL and MariaDB `set` |
 | `json`, `jsonb` | A JSON document. Only PostgreSQL distinguishes `jsonb` |
-| `date`, `time`, `time_tz` | A calendar date or a time of day. Only PostgreSQL stores the time zone of `time_tz`. On SurrealDB, use `time` for a time of day |
+| `date`, `time`, `time_tz` | A calendar date or a time of day. Only PostgreSQL stores the time zone of `time_tz`. SurrealDB rejects `time_tz`. Use `time` for a time of day |
 | `date_time` | A wall-clock date and time without a time zone, such as an appointment at 9:00 wherever it takes place |
 | `timestamp` | A moment in time, which Laravel writes in UTC. PostgreSQL uses `timestamp` and MySQL, MariaDB, SQLite, and SurrealDB use `datetime` |
 | `timestamps()` | Nullable `created_at` and `updated_at` timestamps |
@@ -499,14 +499,14 @@ tx.schema()
 
 Use the number of dimensions your embedding model returns. This example uses the three-dimensional embedding from the [vector similarity example](queries.md#vector-similarity).
 
-Chaining `.index()` directly on a `vector` column automatically creates a cosine-distance vector index (HNSW with `vector_cosine_ops` on PostgreSQL, or `VECTOR INDEX ... DISTANCE=cosine` on MariaDB). When adding a vector index to an existing column inside `alter`, call `table.vector_index("embedding")` instead of `table.index("embedding")`. MariaDB supports indexing at most one vector column per table, and the column must be `NOT NULL`.
+Chaining `.index()` directly on a `vector` column automatically creates a cosine-distance vector index (HNSW with `vector_cosine_ops` on PostgreSQL, or `VECTOR INDEX ... DISTANCE=cosine` on MariaDB). On PostgreSQL and MariaDB, when adding a vector index to an existing column inside `alter`, call `table.vector_index("embedding")` instead of `table.index("embedding")`. MariaDB supports indexing at most one vector column per table, and the column must be `NOT NULL`.
 
 <a name="changing-large-tables"></a>
 ## Changing large tables
 
 A change that completes instantly on a new table can block a busy production table for minutes if the database rewrites rows or locks writes. Each database engine provides specific options to keep tables available during alterations.
 
-On PostgreSQL and SurrealDB, chain `.online()` to build the index while writes continue. Place the change in a [non-transactional migration](migrations.md#running-a-migration-without-a-transaction) that accepts `&Connection`. MySQL, MariaDB, and SQLite ignore `.online()`.
+On PostgreSQL, creating an index normally blocks writes to the table until the index finishes building. Chain `.online()` to emit `CREATE INDEX CONCURRENTLY` so writes can continue. Because PostgreSQL does not allow concurrent index creation inside a transaction, place it in a [non-transactional migration](migrations.md#running-a-migration-without-a-transaction) that accepts `&Connection`. On SurrealDB, also use `.online()` outside a transaction to build the index while writes continue. MySQL, MariaDB, and SQLite ignore `.online()`.
 
 ```rust
 use laravel::db::Connection;
@@ -520,7 +520,7 @@ pub async fn migrate(db: &Connection) -> laravel::Result<()> {
 }
 ```
 
-PostgreSQL uses `CREATE INDEX CONCURRENTLY`. SurrealDB schedules the index build at commit. Laravel checks [the build status](https://surrealdb.com/docs/reference/query-language/statements/info) on the writer for up to five minutes. A failed build or a timeout leaves the definition in place. Inspect it with `INFO FOR INDEX` and correct any conflicting rows. To rebuild an existing index, call `db.schema().rebuild_index("users", "users_last_seen_at_index").await?`. To rebuild it concurrently and wait for completion, use `rebuild_index_online` outside a transaction. If another process started the build, `db.schema().wait_for_index("users", "users_last_seen_at_index", Duration::from_secs(60)).await?` waits for the index without starting another build.
+SurrealDB schedules the index build at commit. Laravel checks [the build status](https://surrealdb.com/docs/reference/query-language/statements/info) on the writer for up to five minutes. A failed build or a timeout leaves the definition in place. Inspect it with `INFO FOR INDEX` and correct any conflicting rows. To rebuild an existing index, call `db.schema().rebuild_index("users", "users_last_seen_at_index").await?`. To rebuild it concurrently and wait for completion, use `rebuild_index_online` outside a transaction. If another process started the build, `db.schema().wait_for_index("users", "users_last_seen_at_index", Duration::from_secs(60)).await?` waits for the index without starting another build.
 
 On MySQL and MariaDB, chaining `.instant()` adds, modifies, or drops a column by updating only table metadata without copying rows. Chaining `.lock(..)` on a column, index, or foreign key caps the locking level allowed for the statement: `Lock::None` permits concurrent reads and writes, while `Lock::Shared` permits concurrent reads. If the database cannot perform the operation under those constraints, the statement fails instead of copying or locking the table. Other databases ignore both options:
 

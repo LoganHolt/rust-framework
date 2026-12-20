@@ -306,6 +306,7 @@ impl Pool {
             // Roll back a dropped transaction before the checkout reset, whose release would keep its writes.
             if let Some(depth) = entry.pending_rollback_to {
                 if depth == 0 {
+                    // Roll back in place so closing doesn't destroy a private in-memory SQLite database.
                     if !entry.conn.rollback_abandoned(deadline).await {
                         self.close_in_background(entry.conn);
                         continue;

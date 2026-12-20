@@ -1,4 +1,4 @@
-//! The database drivers, over `tokio-postgres`, `mysql_async`, `rusqlite`, and `surrealdb`.
+//! Thin internal database driver layer over `tokio-postgres`, `mysql_async`, `rusqlite`, and `surrealdb`.
 
 pub(crate) mod error;
 #[cfg(feature = "database-mysql")]

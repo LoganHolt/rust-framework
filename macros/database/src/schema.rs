@@ -4,8 +4,9 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::LitStr;
 
-/// Embed each `<connection>-schema.sql`, `<connection>-schema.surql` and `<connection>-schema.dump` file in the directory. A
-/// missing directory embeds none, so an application compiles before its first dump.
+/// Embed each `<connection>-schema.sql`, `<connection>-schema.dump`, and `<connection>-schema.surql`
+/// file in the directory. A missing directory embeds none, so an application compiles before
+/// its first dump.
 pub(crate) fn expand(literal: LitStr) -> syn::Result<TokenStream> {
     let error = |message: String| syn::Error::new(literal.span(), message);
     let manifest = std::env::var("CARGO_MANIFEST_DIR").map_err(|_| error("`CARGO_MANIFEST_DIR` isn't set".into()))?;

@@ -43,7 +43,7 @@ pub struct Column {
     pub default: Option<String>,
     /// Whether the database generates the column's values from a sequence.
     pub auto_increment: bool,
-    /// The column's comment, if the database reports it.
+    /// The column's comment, on PostgreSQL, MySQL, MariaDB, and SurrealDB.
     pub comment: Option<String>,
     /// The field's SurrealDB `REFERENCE ON DELETE` action, such as `UNSET`.
     /// A reference can point to a record that doesn't exist.
@@ -375,11 +375,13 @@ impl<'a> Schema<'a> {
         })
     }
 
-    /// Return the user-defined types of the PostgreSQL schemas on the search path or of
-    /// the current SurrealDB database. PostgreSQL's automatically created array types are omitted.
+    /// Return the user-defined types of the PostgreSQL schemas on the search path, such as enums
+    /// and domains. The list leaves out the array type that PostgreSQL creates for each type.
+    /// On SurrealDB, return the types defined in the current database.
     ///
     /// # Errors
-    /// Returns an error when the query fails or this driver doesn't support user-defined types.
+    /// Returns an error when the query fails. Also returns an error on MySQL, MariaDB, and
+    /// SQLite, which don't support user-defined types.
     #[track_caller]
     pub fn types(self) -> BoxFuture<'a, Result<Vec<UserType>>> {
         let location = Location::caller();

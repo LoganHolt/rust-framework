@@ -14,9 +14,9 @@ use crate::numeric::Decimal;
 /// A value to bind to a query, which keeps its SQL type even when it's NULL.
 ///
 /// Every type `Query::bind` and `db::query!` accept converts into a `Value`, including references
-/// and `Option`s. `None` binds as a typed NULL on SQL databases and as `NONE` on SurrealDB.
-/// Bytes bind as binary. Collections of
-/// [`JsonElement`](super::JsonElement) types, and types that derive `db::Json`, bind as JSON.
+/// and `Option`s, with `None` as a typed NULL on SQL databases or `NONE` on SurrealDB. Bytes
+/// bind as binary. Collections of [`JsonElement`](super::JsonElement) types, and types that
+/// derive `db::Json`, bind as JSON.
 ///
 /// Dates and times keep their instant, not the timezone they were shown in. Connections run in UTC,
 /// so a value stored without a timezone is a UTC time. PostgreSQL and MySQL keep times to the
@@ -60,7 +60,8 @@ pub enum Value<'a> {
     Uuid(Option<Uuid>),
     /// A ULID stored as text.
     Ulid(Option<Ulid>),
-    /// A vector embedding on PostgreSQL with pgvector, MariaDB 11.7 or later, or SurrealDB.
+    /// A vector embedding or SQL NULL, on PostgreSQL with pgvector and on MariaDB 11.7 or later.
+    /// On SurrealDB, a vector embedding or `NONE`.
     Vector(Option<Cow<'a, [f32]>>),
     /// A table-qualified SurrealDB record identity or `NONE`.
     #[cfg(feature = "database-surrealdb")]

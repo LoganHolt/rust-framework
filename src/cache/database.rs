@@ -223,7 +223,8 @@ impl Store for DatabaseStore {
         let surreal = connection.driver().is_surrealdb();
         let mut retries = 0;
         loop {
-            // SurrealDB reads a snapshot, so the update checks the value and expiration again...
+            // A locking read sees the latest committed value inside a transaction, where a snapshot read...
+            // would keep returning the value the update below no longer matches...
             let read = values.clone().select(["value", "expiration"]);
             let read = if surreal {
                 read.use_write_connection()
@@ -245,6 +246,7 @@ impl Store for DatabaseStore {
 
             let mut change = values.clone().filter(col("value").eq(current));
             if surreal {
+                // SurrealDB reads a snapshot, so the update checks the value and expiration again...
                 change = change.filter(col("expiration").eq(expires) & col("expiration").gt(now()));
             }
             if change.update(values! { value: value.to_string() }).await? > 0 {

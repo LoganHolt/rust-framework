@@ -244,8 +244,13 @@ pub fn surreal_database(name: &str) -> laravel::Result<laravel::config::database
     ))
 }
 
-/// Run each portable scenario on every enabled database. A scenario that
-/// requires SQL syntax, such as SKIP LOCKED, belongs under `@sql_only`.
+/// One test per scenario and database. SQLite runs in memory, and the PostgreSQL and MySQL
+/// servers the environment names each get a fresh database named `$database`. Each scenario is a
+/// function in the calling module that takes the `Application` its `app(connection)` function builds.
+///
+/// SurrealDB runs each portable scenario in memory or on a disposable server, or both, depending
+/// on the enabled features. A scenario that requires SQL syntax, such as `SKIP LOCKED`, belongs
+/// under `@sql_only`.
 #[cfg(feature = "database-sqlite")]
 macro_rules! on_each_database {
     ($($scenario:ident => $database:literal,)* $(@sql_only $($sql:ident => $name:literal,)*)?) => {

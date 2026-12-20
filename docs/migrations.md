@@ -388,11 +388,11 @@ fn main() {
 }
 ```
 
-If no embedded schema file exists for a connection, Laravel checks the `database/schema` directory on disk.
+If no embedded schema file exists for a connection, Laravel reads `database/schema/<connection>-schema.sql` from disk instead. If both `.dump` and `.sql` files exist for that connection, Laravel uses the `.dump` file. SurrealDB uses `database/schema/<connection>-schema.surql`.
 
 On SurrealDB, `schema:dump` writes `<connection>-schema.surql` using the SDK. The file contains schema definitions and the migration history. It excludes application rows, database users, access definitions, and parameters. Provision these separately and review functions and events for sensitive literals before committing the file. Restore into an empty database with the same compatibility level. Laravel checks the level recorded in the dump before `migrate:fresh` drops any tables. Use a database backup when you need to preserve data and sequence positions.
 
-Keep only one dump format for each connection name. If a `.surql` file and an SQL dump share the same name, Laravel reports the conflict.
+A `.surql` file must be the only dump for its connection. Laravel reports an error if it finds a `.sql` or `.dump` file for the same connection alongside it.
 
 If your application's tests use a different database connection than local development, dump a schema file for that connection too so your tests can build their database from it:
 

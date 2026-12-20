@@ -465,8 +465,8 @@ impl Blueprint {
 
     /// Add a vector column that holds an embedding of `dimensions` floats.
     ///
-    /// Vector columns work on PostgreSQL with pgvector, MariaDB 11.7 or later, and SurrealDB.
-    /// Calling [`ColumnDefinition::index`] on the column adds a vector index.
+    /// Vector columns work on PostgreSQL with the pgvector extension, MariaDB 11.7 or later,
+    /// and SurrealDB. Calling [`ColumnDefinition::index`] on the column adds a vector index.
     pub fn vector(&mut self, name: impl Into<String>, dimensions: u32) -> &mut ColumnDefinition {
         self.column(name, Type::Vector(dimensions))
     }
@@ -540,8 +540,8 @@ impl Blueprint {
     }
 
     /// Add a full-text index on `columns` for [`db::search`](crate::db::search), on PostgreSQL,
-    /// MySQL, MariaDB, and SurrealDB. On PostgreSQL, the index covers the same expression that the search
-    /// compiles to.
+    /// MySQL, MariaDB, and SurrealDB. On PostgreSQL, the index covers the same expression that
+    /// the search compiles to. On SurrealDB, add a separate index for each column.
     pub fn full_text(&mut self, columns: impl IntoColumns) -> &mut IndexDefinition {
         self.push_index(IndexKind::FullText, columns.into_columns())
     }
@@ -552,8 +552,8 @@ impl Blueprint {
     }
 
     /// Add a cosine-distance index on a vector column, for [`Expr::cosine_distance`]. The index
-    /// works on PostgreSQL with pgvector, MariaDB 11.7 or later, and SurrealDB. On
-    /// SurrealDB, declare the field in the same blueprint. The default is HNSW.
+    /// works on PostgreSQL with pgvector, as an HNSW index, and on MariaDB 11.7 or later.
+    /// On SurrealDB, declare the field in the same blueprint. The default is HNSW.
     /// Chain `.algorithm("diskann")` to use DiskANN.
     pub fn vector_index(&mut self, column: impl Into<String>) -> &mut IndexDefinition {
         self.push_index(IndexKind::Vector, vec![column.into()])
@@ -1334,11 +1334,12 @@ impl IndexDefinition {
         self
     }
 
-    /// Set the PostgreSQL text search configuration or SurrealDB stemming language of a full-text index.
-    /// The default on PostgreSQL is `english`. On SurrealDB, the default analyzer doesn't stem words.
-    ///
+    /// Set the PostgreSQL text search configuration of a full-text index. The default is `english`.
     /// Pass the same configuration to [`Search::language`](crate::db::Search::language) so that
     /// searches use the index.
+    ///
+    /// On SurrealDB, set the stemming language on the index alone. The default analyzer doesn't
+    /// stem words. Searches use the index's analyzer automatically.
     pub fn language(&mut self, language: impl Into<String>) -> &mut Self {
         self.language = Some(language.into());
         self
@@ -1360,10 +1361,13 @@ impl IndexDefinition {
         self
     }
 
-    /// On PostgreSQL and SurrealDB, build the index concurrently with writes.
-    /// Run the change outside a transaction, such as in a migration that takes
-    /// `&Connection`. On SurrealDB, Laravel waits up to five minutes for the
-    /// committed index to become ready. Other databases ignore this setting.
+    /// On PostgreSQL, build the index `concurrently`, so that writes to the table continue while
+    /// the index builds.
+    ///
+    /// PostgreSQL can't build an index concurrently inside a transaction, so run the change on a
+    /// connection, such as in a migration that takes `&Connection`. On SurrealDB, also build the
+    /// index outside a transaction. Laravel waits up to five minutes for the committed index to
+    /// become ready. Other databases ignore this setting.
     ///
     /// ```no_run
     /// # async fn example(db: &laravel::db::Connection) -> laravel::Result<()> {

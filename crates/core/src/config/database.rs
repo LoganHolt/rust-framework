@@ -482,7 +482,10 @@ impl ConnectionConfig {
     /// [`acquire_timeout`](Self::acquire_timeout), and not when the pool hands out a connection
     /// that's already open, so a password only needs to stay valid until the connection has
     /// logged in. When the provider fails, acquiring the connection fails with its error.
-    /// PostgreSQL, MySQL and authenticated remote SurrealDB connections use it.
+    /// PostgreSQL and MySQL connections use it. SQLite connections have no password and refuse it.
+    /// Authenticated remote SurrealDB connections use it for passwords, bearer keys, or database
+    /// tokens. If a SurrealDB session expires, the next connection asks the provider for a fresh
+    /// credential. Embedded SurrealDB connections refuse the provider.
     ///
     /// ```
     /// use laravel::config::database::ConnectionConfig;
@@ -1253,8 +1256,9 @@ impl Endpoint {
         }
     }
 
-    /// Returns an endpoint that connects to other PostgreSQL, MySQL or SurrealDB hosts, such as `replica-1`
-    /// or `10.0.0.6:5432`, and keeps the source's credentials, database, and options.
+    /// Returns an endpoint that connects to other PostgreSQL, MySQL, or remote SurrealDB hosts,
+    /// such as `replica-1` or `10.0.0.6:5432`, and keeps the source's credentials, database, and
+    /// options.
     pub fn hosts(addresses: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             hosts: addresses
