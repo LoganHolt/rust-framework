@@ -224,6 +224,42 @@ To customize the join table or column names, pass them as attribute arguments:
 pub roles: BelongsToMany<Role>,
 ```
 
+<a name="surrealdb-edges"></a>
+#### SurrealDB edges
+
+With [SurrealDB](database.md#surrealdb), you can use a directed edge as the join row. For example, a reader reviews a book. Create a [relation table](schema.md#surrealdb-records) with one review per reader and book.
+
+```rust
+tx.schema().create("reviews", |table| {
+    table.relation("readers", "books");
+    table.unique(["in", "out"]);
+}).await?;
+```
+
+Follow the edge out from the reader or in from the book. Both relationships use the same row.
+
+```rust
+use laravel::model::{BelongsToMany, model};
+
+#[model]
+pub struct Reader {
+    pub id: i64,
+    pub name: String,
+    #[belongs_to_many(table = "reviews", edge = "out")]
+    pub books: BelongsToMany<Book>,
+}
+
+#[model]
+pub struct Book {
+    pub id: i64,
+    pub title: String,
+    #[belongs_to_many(table = "reviews", edge = "in")]
+    pub readers: BelongsToMany<Reader>,
+}
+```
+
+`reader.books().attach(&book).await?` writes the reader's record ID to `in` and the book's to `out`. The edge supplies both join keys. You may [define a join-row model](#defining-join-row-models) to store extra attributes such as a rating. In that case specify the table on `#[join_row]`. Use [`db::relate`](database.md#surrealdb-relations) to assign the edge a specific record ID.
+
 <a name="has-one-of-many"></a>
 ### Has one of many
 

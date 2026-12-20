@@ -172,9 +172,38 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 
 Use a WebSocket or embedded [SurrealDB connection](database.md#surrealdb) for migrations. If you manage the schema with [SurrealKit](https://surrealdb.com/docs/operate/schema-migration), you can use the driver without registering Laravel migrations. Choose one owner for each schema object.
 
-A migration that accepts `&mut Transaction<'_>` commits its changes and its migration record together. A migration that accepts `&Connection` can leave changes in place on failure. Make those steps safe to run again. On SurrealDB 4.1, keep a synchronous index build in a separate transaction from writes to the table it indexes. Use [`online()`](schema.md#changing-large-tables) on a connection to build an index concurrently and wait for it to become ready. Coordinate deployments that build indexes on the same server. SurrealDB can report a write conflict even for builds in separate databases. Laravel retries standalone schema changes on a confirmed conflict. Migration callbacks run once.
+A migration that accepts `&mut Transaction<'_>` commits its changes and its migration record together. A migration that accepts `&Connection` can leave changes in place on failure. Make those steps safe to run again. On SurrealDB 4.1, keep a synchronous index build in a separate transaction from writes to the table it indexes. Use [`online()`](schema.md#changing-large-tables) on a connection to build an index concurrently and wait for it to become ready. Coordinate deployments that build indexes on the same server. SurrealDB can report a write conflict even for builds in separate databases. Laravel retries standalone schema changes and schema restores on a confirmed transaction conflict. Migration callbacks run once.
 
-Use `tx.query` for native definitions such as analyzers, relation tables, events, and views. Specify permissions explicitly on materialized views. On an existing database, plan and test a backfill before requiring a new field. At compatibility level 4, a populated `SCHEMAFULL` table may require an explicit [migration for existing rows](https://surrealdb.com/docs/operate/schema-migration/existing-records). For example, give existing stock entries a source and require future inserts to supply one.
+An existing database can keep compatibility level 3 after the server moves to 4.1. Check `RETURN (INFO FOR DB).compatibility` before applying migrations. Follow the [SurrealDB upgrade guide](https://surrealdb.com/docs/operate/upgrading/3x-to-4x) and [4.1 upgrade notes](https://surrealdb.com/changelog/surrealdb/4.1.0) for backups and index rebuilds. Test the change to level 4 separately on a copy. Laravel leaves the compatibility level to the database administrator.
+
+The schema builder can create [relation tables](schema.md#surrealdb-records), analyzers, functions, events, and materialized views. For example, index the title of each book and publish only visible books through a view.
+
+```rust
+tx.schema().create_analyzer("words", "TOKENIZERS blank, class FILTERS lowercase").await?;
+tx.schema().alter("books", |table| {
+    table.full_text("title").analyzer("words");
+}).await?;
+
+tx.schema().create_view(
+    "catalog",
+    "SELECT title, visible FROM books",
+    "FOR select WHERE visible",
+).await?;
+```
+
+A view has its own permissions. Always specify who can read it, even if access to the underlying records is restricted. Use trusted SurrealQL for the definitions. `create_function` runs the function with the caller's permissions. `create_event` takes the table, event name, condition and body.
+
+```rust
+tx.schema().create_function(
+    "library::label", "$title: string", "RETURN string::uppercase($title);", "FULL",
+).await?;
+
+tx.schema().create_event(
+    "books", "track", "$event = 'CREATE'", "CREATE changes SET book = $after.id;",
+).await?;
+```
+
+Use `tx.query` for other native definitions. On an existing database, plan and test a backfill before requiring a new field. At compatibility level 4, a populated `SCHEMAFULL` table may require an explicit [migration for existing rows](https://surrealdb.com/docs/operate/schema-migration/existing-records). For example, give existing stock entries a source and require future inserts to supply one.
 
 ```rust
 tx.query(

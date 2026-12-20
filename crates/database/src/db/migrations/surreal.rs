@@ -1,5 +1,5 @@
-//! Native schema-only dumps. Never use an unrestricted datastore export: it
-//! also includes application rows, credentials, and access definitions.
+//! Build schema dumps from SurrealDB's definitions. A full export would include
+//! application rows, credentials, and access definitions.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -15,6 +15,9 @@ use crate::db::{AssertSqlSafe, Connection, Driver, Literal, Row};
 use crate::error::fail;
 
 type Definitions = BTreeMap<String, String>;
+
+// A restore or reset may need to wait for an index build in another database...
+const SCHEMA_ATTEMPTS: u32 = 10;
 
 const COMPATIBILITY: &str = "-- SurrealDB compatibility ";
 
@@ -115,7 +118,7 @@ impl Catalog {
                 dependents,
             });
         }
-        // Emit vertices before relations, then views after all their sources.
+        // Relations need their endpoint tables, and views need their sources...
         tables.sort_by_key(|t| (t.view, t.relation));
         let mut ordered = Vec::new();
         while !tables.is_empty() {
@@ -147,8 +150,7 @@ pub(super) async fn dump(connection: &Connection, migration_data: bool) -> Resul
     for section in ["fields", "indexes", "events"] {
         for table in &catalog.tables {
             for (name, mut definition) in definitions(&table.info, section)? {
-                // Typed arrays create child fields and relations create their
-                // endpoints. Reapply the original permissions and constraints.
+                // SurrealDB already created these fields with their parent array or relation...
                 let endpoint = table.relation && matches!(name.as_str(), "in" | "out");
                 if section == "fields" && (endpoint || name.contains(".*")) {
                     definition = definition.replacen("DEFINE FIELD ", "DEFINE FIELD OVERWRITE ", 1);
@@ -175,8 +177,7 @@ pub(super) async fn dump(connection: &Connection, migration_data: bool) -> Resul
     Ok(out.into_bytes())
 }
 
-// Dumps are trusted application files. Reject accidental data exports,
-// credentials and incompatible schemas before modifying the target database.
+/// Check the schema format and compatibility level before replacing any tables.
 pub(super) async fn validate_dump<'a>(connection: &Connection, path: &Path, bytes: &'a [u8]) -> Result<&'a str> {
     require_transactions(connection)?;
     if path.extension().is_none_or(|ext| ext != "surql") {
@@ -215,9 +216,8 @@ pub(super) async fn validate_dump<'a>(connection: &Connection, path: &Path, byte
 pub(super) async fn load(connection: &Connection, path: &Path, bytes: &[u8]) -> Result<()> {
     let sql = validate_dump(connection, path, bytes).await?;
     connection
-        .transaction(async |tx| {
-            // If a previous attempt created an empty ledger, replace it as
-            // part of the same transaction as the rest of the schema.
+        .transaction_with_attempts(SCHEMA_ATTEMPTS, async |tx| {
+            // A previous attempt may have created an empty migrations table...
             if tx.schema().has_table("migrations").await? {
                 if tx
                     .query("SELECT VALUE true FROM `migrations` LIMIT 1")
@@ -272,11 +272,9 @@ pub(super) async fn drop_all(connection: &Connection) -> Result<()> {
     if statements.is_empty() {
         return Ok(());
     }
-    // Index maintenance can conflict with removing a table. Only retry
-    // these generated removals after a confirmed transaction conflict.
-    // Never repeat the user's migrations or a commit with a lost reply.
+    // Index maintenance can conflict with dropping a table. Retry only the removals...
     connection
-        .transaction_with_attempts(5, async |tx| {
+        .transaction_with_attempts(SCHEMA_ATTEMPTS, async |tx| {
             tx.query(AssertSqlSafe(statements.clone())).unprepared().await?;
             Ok(())
         })

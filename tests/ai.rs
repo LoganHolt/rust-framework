@@ -2075,27 +2075,27 @@ async fn custom_provider_driver_registered_via_app_ai_extend() {
 #[cfg(feature = "database-sqlite")]
 #[tokio::test]
 async fn database_conversations_persist_turns_and_enforce_ownership() {
-    conversation_contract("sqlite::memory:").await
+    conversation_contract("sqlite::memory:", false).await
 }
 
 #[cfg(feature = "database-surrealdb-mem")]
 #[tokio::test]
 async fn surrealdb_conversations_persist_turns_and_enforce_ownership() {
-    conversation_contract("surreal+mem://test/conversations").await
+    conversation_contract("surreal+mem://test/conversations", false).await
 }
 
 #[cfg(feature = "database-surrealdb")]
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_SURREALDB_URL pointing to a disposable root instance"]
 async fn surrealdb_server_stores_turns_and_batches_embeddings() -> laravel::Result<()> {
-    conversation_contract(support::surreal_url("turns")?.as_str()).await;
+    conversation_contract(support::surreal_url("turns")?.as_str(), true).await;
     conversation_helper_contract(support::surreal_url("resume")?.as_str()).await;
     text_vector_query(support::surreal_url("embeddings")?.as_str()).await;
     Ok(())
 }
 
 #[cfg(any(feature = "database-sqlite", feature = "database-surrealdb"))]
-async fn conversation_contract(url: &str) {
+async fn conversation_contract(url: &str, reconnect: bool) {
     let url = url.to_owned();
     use laravel::config::database::ConnectionConfig;
     use laravel::time::ToSpan;
@@ -2184,6 +2184,10 @@ async fn conversation_contract(url: &str) {
         assert!(assistant_meta["provider"].is_string());
         assert!(assistant_meta["model"].is_string());
 
+        if reconnect {
+            laravel::db::default_connection().unwrap().disconnect();
+        }
+
         // Turn 2: continue the same conversation and verify prior messages were loaded...
         let turn2 = ai::agent("Remember the user's name.")
             .for_user(&alice)
@@ -2197,6 +2201,14 @@ async fn conversation_contract(url: &str) {
             "expected turn 1 history to be loaded: {:?}",
             turn2.messages
         );
+
+        let history = turn2.messages.iter().map(|message| message.text()).collect::<Vec<_>>();
+        let greeting = history.iter().position(|text| text.contains("Hi, I'm Alice.")).unwrap();
+        let reply = history
+            .iter()
+            .position(|text| text.contains("Nice to meet you, Alice!"))
+            .unwrap();
+        assert!(greeting < reply);
 
         // Ownership check: Bob (or a different `(type, id)` tuple) gets 404...
         let err = ai::agent("Remember the user's name.")
@@ -4706,6 +4718,40 @@ async fn text_vector_query(url: &str) {
             panic!("expected search results")
         };
         assert_eq!(rows, &json!([{"id": 1, "title": "Napa Guide"}]));
+
+        if connection.driver().is_surrealdb() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let attempts = AtomicUsize::new(0);
+            let matches = connection
+                .transaction_with_attempts(3, async |tx| {
+                    let titles: Vec<String> = connection
+                        .table("ai_embedding_test_docs")
+                        .select(["title"])
+                        .similar_to("embedding", "Rust web framework", 0.9)
+                        .get()
+                        .await?;
+
+                    // A second writer wins the first attempt after we've embedded the query...
+                    tx.query("UPDATE ai_embedding_test_docs:2 SET title = 'Rust'")
+                        .statement()
+                        .await?;
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        connection
+                            .clone()
+                            .outside_transaction()
+                            .query("UPDATE ai_embedding_test_docs:2 SET title = 'Revised Guide'")
+                            .statement()
+                            .await?;
+                    }
+                    Ok(titles)
+                })
+                .await
+                .unwrap();
+            assert_eq!(attempts.into_inner(), 2);
+            assert_eq!(matches, ["Revised Guide"]);
+            fake.assert_generated_times(2);
+        }
 
         connection
             .schema()

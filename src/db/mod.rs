@@ -58,7 +58,9 @@ pub use laravel_database::db::{
 };
 #[cfg(feature = "database-surrealdb")]
 #[doc(inline)]
-pub use laravel_database::db::{LiveAction, LiveError, LiveNotification, LiveQuery, RecordId, RecordKey, relate};
+pub use laravel_database::db::{
+    EncodedSurreal, LiveAction, LiveError, LiveNotification, LiveQuery, RecordId, RecordKey, Surreal, relate,
+};
 /// A struct whose fields are columns of a model's table, re-exported here beside its derive.
 #[doc(inline)]
 pub use laravel_database::model::Embed;

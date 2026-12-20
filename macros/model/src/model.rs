@@ -1782,6 +1782,16 @@ mod tests {
             ),
             (
                 "",
+                "struct User { id: i64, #[belongs_to_many(edge = \"sideways\")] friends: BelongsToMany<User> }",
+                "an edge direction must be `out` or `in`",
+            ),
+            (
+                "",
+                "struct User { id: i64, #[belongs_to_many(edge = \"in\", foreign_join_key = \"owner\")] friends: BelongsToMany<User> }",
+                "an edge uses `in` and `out` as its join keys, so remove `foreign_join_key`",
+            ),
+            (
+                "",
                 "struct User { id: i64, #[belongs_to_many] friends: BelongsToMany<User> }",
                 "`friends` gives both of its join table's columns the name `user_id`",
             ),

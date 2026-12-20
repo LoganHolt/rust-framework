@@ -130,9 +130,7 @@ impl Connection {
         for attempt in 1..=attempts {
             match run().await {
                 Err(error) if attempt < attempts && retryable(&error) => {
-                    // Workers reading the same queue head can collide on every
-                    // snapshot. Give each one a different, bounded delay.
-                    #[cfg(feature = "database-surrealdb")]
+                    // Workers reading the same queue head can collide on every retry...
                     if self.driver().is_surrealdb() {
                         let window = 4_u32 << attempt.min(7);
                         let delay = 1 + getrandom::u32().unwrap_or(window / 2) % window;
@@ -149,8 +147,7 @@ impl Connection {
     /// just this group. Without one, a failed or interrupted group must
     /// prevent the surrounding transaction from committing a partial write.
     pub(crate) async fn atomic_write<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
-        #[cfg(feature = "database-surrealdb")]
-        if self.driver().is_surrealdb()
+        if !self.driver().supports_savepoints()
             && let Some(joined) = self.joined(None)?
         {
             let mut guard = WriteGuard(Some(joined.pinned));
@@ -164,10 +161,8 @@ impl Connection {
     }
 }
 
-#[cfg(feature = "database-surrealdb")]
 struct WriteGuard(Option<Pinned>);
 
-#[cfg(feature = "database-surrealdb")]
 impl Drop for WriteGuard {
     fn drop(&mut self) {
         let Some(pinned) = &self.0 else { return };
@@ -175,8 +170,7 @@ impl Drop for WriteGuard {
             pinned.shared.abandoned.store(true, Ordering::Release);
             return;
         };
-        // Retain the original cause of a query failure. A hook can also
-        // fail or be cancelled between two successful queries.
+        // A hook can fail between writes. Keep the original error when a query already failed...
         if physical.state.is_usable() {
             physical.state = State::Aborted(crate::error::fail(
                 "a group of writes did not finish and SurrealDB cannot roll it back separately",
@@ -212,7 +206,7 @@ impl<'c> Transaction<'c> {
     /// Begin a level inside `outer`: a root transaction inside a newly shared connection's depth zero,
     /// or a savepoint inside an open level, whose frame is `parent`.
     pub(super) async fn new(connection: Connection, outer: Pinned, parent: Option<Arc<Frame>>) -> Result<Self> {
-        if connection.driver().is_surrealdb() && outer.depth != 0 {
+        if !connection.driver().supports_savepoints() && outer.depth != 0 {
             return Err(crate::error::fail(
                 "SurrealDB doesn't support nested transactions or savepoints",
             ));
@@ -1123,7 +1117,7 @@ async fn fk_enabled(conn: &mut DriverConn, driver: Driver) -> Result<bool> {
         Driver::Postgres => return Ok(false),
     };
     let row = conn
-        .query_one(sql, &[], 6, false, false)
+        .query_one(sql, &Default::default(), 6, false, false)
         .await?
         .ok_or_else(|| crate::error::fail("failed to read foreign key setting"))?;
     let row = super::Row(row);

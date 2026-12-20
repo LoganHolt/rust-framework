@@ -290,7 +290,6 @@ impl DatabaseAssertion {
     }
 
     async fn rows(&self, connection: &Connection, columns: &Map<String, Value>) -> Vec<Row> {
-        // Compare as text so even large integer keys retain their exact value.
         let driver = connection.driver();
         let text = match driver {
             Driver::MySql | Driver::MariaDb => "CHAR",
@@ -305,10 +304,10 @@ impl DatabaseAssertion {
                 .map(|(i, column)| {
                     let name = quote(driver, column);
                     if !driver.is_surrealdb() {
+                        // Comparing as text keeps even large integer keys exact...
                         return format!("CAST({name} AS {text})");
                     }
-                    // Preserve missing positions, use scalar keys and decode
-                    // native numbers without SurrealQL's width suffixes.
+                    // A missing field would leave out its column and shift the ones after it...
                     if column == "id" {
                         format!("record::id(id) AS c{i}")
                     } else {

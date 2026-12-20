@@ -81,7 +81,7 @@ async fn drop_sqlite(connection: &Connection) -> Result<()> {
     // connection outside any, and restores the setting it found. It drops one object per statement...
     let mut lease = connection.lease().await?;
     let row = lease
-        .query_one("PRAGMA foreign_keys", &[], 6, false, false)
+        .query_one("PRAGMA foreign_keys", &Default::default(), 6, false, false)
         .await?
         .ok_or_else(|| crate::error::fail("failed to read SQLite foreign_keys setting"))?;
     let enforced = crate::db::Row(row).try_get::<i64>(0)? != 0;

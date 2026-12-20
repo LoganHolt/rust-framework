@@ -205,8 +205,9 @@ pub struct ConnectionConfig {
     /// The most physical connections that each host's pool opens. The default is 10. Use 1 for
     /// an in-memory SQLite database.
     pub max_connections: u32,
-    /// The number of fractional digits of seconds that times keep, from 0 for whole seconds to 6
-    /// for microseconds. The default is 6. Timestamps, date-times, and times are truncated to this
+    /// The number of fractional digits of seconds that times keep, from 0 for whole seconds
+    /// to 6 for microseconds, or up to 9 on SurrealDB. The default is 6.
+    /// Timestamps, date-times, and times are truncated to this
     /// precision before they reach the database. The schema builder's time columns use it too,
     /// unless they set their own [`precision`](crate::db::schema::ColumnDefinition::precision).
     pub time_precision: u8,
@@ -237,13 +238,6 @@ impl ConnectionConfig {
     /// connection is first used.
     pub fn new(url: impl Into<String>) -> Self {
         Self::from_source(Source::Url(url.into()))
-    }
-
-    /// Returns a SurrealDB connection using typed options.
-    #[cfg(feature = "database-surrealdb")]
-    #[must_use]
-    pub const fn surrealdb(options: SurrealOptions) -> Self {
-        Self::from_source(Source::SurrealDb(options))
     }
 
     /// Returns a SQLite connection that uses typed options.
@@ -315,6 +309,23 @@ impl ConnectionConfig {
     #[must_use]
     pub const fn mariadb(options: MySqlOptions) -> Self {
         Self::from_source(Source::MariaDb(options))
+    }
+
+    /// Returns a SurrealDB connection that uses typed options.
+    ///
+    /// ```
+    /// # #[cfg(feature = "database-surrealdb")] {
+    /// use laravel::config::database::{ConnectionConfig, SurrealOptions};
+    ///
+    /// let options = SurrealOptions::new().host("localhost").namespace("app").database("main");
+    ///
+    /// let config = ConnectionConfig::surrealdb(options);
+    /// # }
+    /// ```
+    #[cfg(feature = "database-surrealdb")]
+    #[must_use]
+    pub const fn surrealdb(options: SurrealOptions) -> Self {
+        Self::from_source(Source::SurrealDb(options))
     }
 
     const fn from_source(source: Source) -> Self {
@@ -411,7 +422,7 @@ impl ConnectionConfig {
     }
 
     /// Sets the number of fractional digits of seconds that times keep, from 0 for whole seconds
-    /// to 6 for microseconds. The default is 6.
+    /// to 6 for microseconds, or up to 9 on SurrealDB. The default is 6.
     ///
     /// ```
     /// use laravel::config::database::ConnectionConfig;
@@ -573,10 +584,10 @@ impl fmt::Debug for ConnectionConfig {
 /// What a connection connects to, as a URL or as typed options for one driver.
 ///
 /// A URL's scheme selects its driver. Supported schemes include `sqlite:`, `postgres://`,
-/// `postgresql://`, `mysql://`, `mariadb://`, and `surreal://`. MySQL and MariaDB share a driver but not every statement, so the scheme also
-/// tells the query and schema builders which of the two to write SQL for. SQLite paths, including
-/// the filenames in typed options, are relative to the application's base path. Each typed
-/// options variant needs its driver's Cargo feature.
+/// `postgresql://`, `mysql://`, `mariadb://`, and `surreal://`. MySQL and MariaDB share a driver
+/// but not every statement, so the scheme also tells the query and schema builders which of the
+/// two to write SQL for. SQLite paths, including the filenames in typed options, are relative to
+/// the application's base path. Each typed options variant needs its driver's Cargo feature.
 ///
 /// ```
 /// use laravel::config::database::{ConnectionConfig, Source};
@@ -593,9 +604,6 @@ impl fmt::Debug for ConnectionConfig {
 pub enum Source {
     /// A URL, such as `postgres://app:secret@localhost/app`, including any credentials.
     Url(String),
-    /// Typed SurrealDB transport, scope and authentication settings.
-    #[cfg(feature = "database-surrealdb")]
-    SurrealDb(SurrealOptions),
     /// Typed SQLite options, such as the file, pragmas, and connection settings.
     #[cfg(feature = "database-sqlite")]
     Sqlite(SqliteOptions),
@@ -608,6 +616,9 @@ pub enum Source {
     /// Typed MySQL options for a MariaDB server.
     #[cfg(feature = "database-mysql")]
     MariaDb(MySqlOptions),
+    /// Typed SurrealDB transport, scope and authentication settings.
+    #[cfg(feature = "database-surrealdb")]
+    SurrealDb(SurrealOptions),
 }
 
 /// TLS mode for PostgreSQL and MySQL connections.
@@ -1194,8 +1205,6 @@ impl fmt::Debug for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let variant = match self {
             Self::Url(_) => "Url",
-            #[cfg(feature = "database-surrealdb")]
-            Self::SurrealDb(_) => "SurrealDb",
             #[cfg(feature = "database-sqlite")]
             Self::Sqlite(_) => "Sqlite",
             #[cfg(feature = "database-postgres")]
@@ -1204,6 +1213,8 @@ impl fmt::Debug for Source {
             Self::MySql(_) => "MySql",
             #[cfg(feature = "database-mysql")]
             Self::MariaDb(_) => "MariaDb",
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb(_) => "SurrealDb",
         };
 
         write!(f, "{variant}([redacted])")

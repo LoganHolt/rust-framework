@@ -321,6 +321,55 @@ fn seed_once_seeds_each_test_database_once_and_tests_roll_back_only_their_own_ro
     Ok(())
 }
 
+#[cfg(feature = "database-surrealdb-mem")]
+mod surrealdb {
+    use super::*;
+    use crate::database_surrealdb::application::books;
+
+    #[seeder]
+    async fn catalog() -> laravel::Result<()> {
+        db::table("books").insert(db::values! { title: "Atlas" }).await?;
+        Ok(())
+    }
+
+    #[seeder]
+    async fn incomplete() -> laravel::Result<()> {
+        catalog().await?;
+        Err(laravel::abort_with(500, "the catalog is incomplete"))
+    }
+
+    fn testing() -> ApplicationBuilder {
+        Application::configure()
+            .replace_env(Env::from_iter([("APP_ENV", "testing")]))
+            .with_config(|config, _| {
+                config.database.default = "library".into();
+                let remote = ConnectionConfig::new("surreal://dev@127.0.0.1:1/app/db")
+                    .password_provider(|_| async { panic!("refresh must never open the configured database") });
+                config.database.add_connection("library", remote);
+            })
+            .with_migrations(books())
+            .refresh_database()
+    }
+
+    #[tokio::test]
+    async fn each_new_store_runs_its_seed_once_even_after_a_failed_setup() -> laravel::Result<()> {
+        let error = testing().seed_once(incomplete).create().boot().await.unwrap_err();
+        assert!(format!("{error:?}").contains("the catalog is incomplete"), "{error:?}");
+
+        for _ in 0..2 {
+            let app = testing().seed_once(catalog).create();
+            app.seed(catalog).await;
+            app.assert_database_count("books", 1).await;
+            app.scope(async || db::table("books").insert(db::values! { title: "A second book" }).await)
+                .await?;
+            app.assert_database_count("books", 2).await;
+        }
+
+        testing().create().assert_database_empty("books").await;
+        Ok(())
+    }
+}
+
 #[test]
 fn seed_runs_in_each_tests_transaction() -> laravel::Result<()> {
     let root = TempDir::new("seed-each");

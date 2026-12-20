@@ -147,7 +147,7 @@ fn parse(raw: &str) -> Result<SurrealOptions> {
         return Err(fail("invalid percent encoding in SurrealDB URL"));
     }
     if let Some(query) = url.query() {
-        // query_pairs decodes invalid UTF-8 lossily, including credential data.
+        // `query_pairs` replaces invalid UTF-8, even in credentials.
         percent_encoding::percent_decode_str(query)
             .decode_utf8()
             .map_err(|_| fail("SurrealDB URL options must be UTF-8"))?;

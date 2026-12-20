@@ -1711,6 +1711,52 @@ mod database {
         the_database_store_keeps_runs(application("surreal+mem://test/workflows".into()).await).await;
     }
 
+    #[cfg(feature = "database-surrealdb-mem")]
+    #[tokio::test]
+    async fn surrealdb_prunes_finished_runs_and_their_steps_together() -> laravel::Result<()> {
+        let app = application("surreal+mem://test/prune".into()).await;
+        let run = app.workflow(Onboard { user_id: 1 }).await;
+        app.travel(3.days());
+        run.advance().await;
+        run.resume("users.1.subscribed", Subscribed { plan: "pro".into() })
+            .await;
+        run.assert_completed_with("pro");
+        let sleeping = app.workflow(Onboard { user_id: 2 }).await;
+        sleeping.assert_sleeping();
+        app.travel(3.days());
+
+        let steps = || db::table("workflow_steps").filter(db::col("run_id").eq(run.id().to_string()));
+        app.scope(async || {
+            assert!(steps().count().await? > 0);
+            db::default_connection()?
+                .query("DEFINE EVENT hold_steps ON workflow_steps WHEN $event = 'DELETE' THEN { THROW 'held' }")
+                .statement()
+                .await
+        })
+        .await?;
+        app.command("workflow:prune --hours=24").await.assert_failed();
+        app.scope(async || {
+            assert!(workflow::find(run.id()).await?.is_some());
+            assert!(steps().count().await? > 0);
+            db::default_connection()?
+                .query("REMOVE EVENT hold_steps ON workflow_steps")
+                .statement()
+                .await
+        })
+        .await?;
+        app.command("workflow:prune --hours=24")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("1 workflow run deleted.");
+        app.scope(async || {
+            assert!(workflow::find(run.id()).await?.is_none());
+            assert_eq!(steps().count().await?, 0);
+            assert!(workflow::find(sleeping.id()).await?.is_some());
+            Ok(())
+        })
+        .await
+    }
+
     #[tokio::test]
     async fn sqlite_keeps_runs() {
         let directory = crate::support::TempDir::new("workflows");

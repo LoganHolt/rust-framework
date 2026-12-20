@@ -768,8 +768,7 @@ impl<M> FoundOrCreated<M> {
 /// that `query` finds on the writer connection instead.
 async fn insert_or_first<M: Model>(create: CreateBuilder<M>, query: Builder<M>) -> Result<FoundOrCreated<M>> {
     let connection = create.connection()?;
-    // A failed insert can abort the transaction. On SurrealDB there is no
-    // savepoint and the current snapshot cannot see a concurrent winner.
+    // SurrealDB has no savepoints, so a failed insert aborts the surrounding transaction...
     let nested = connection.in_transaction();
     let surreal = connection.driver().is_surrealdb();
     let created = if nested {

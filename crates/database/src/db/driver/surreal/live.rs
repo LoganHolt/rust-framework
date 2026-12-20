@@ -13,10 +13,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::db::driver::DriverConn;
+use crate::db::Row;
+use crate::db::driver::{DriverConn, Parameters};
 use crate::db::pools::Lease;
 use crate::db::surrealql::{Statement, statements};
-use crate::db::{Row, Value};
 
 use super::{Protocol, Result, SurrealConn, SurrealRow, check, protocol};
 
@@ -138,7 +138,7 @@ fn session(lease: &Lease) -> Result<&SurrealConn> {
 pub(crate) async fn subscribe(
     mut lease: Lease,
     sql: &str,
-    params: &[Value<'static>],
+    params: &Parameters,
     precision: u8,
     capacity: usize,
     timeout: Duration,
@@ -153,7 +153,7 @@ pub(crate) async fn subscribe(
 
     lease.close_on_drop();
     let client = session(&lease)?.idle()?;
-    let (sql, vars) = super::codec::parameters(sql, params, precision, true)?;
+    let (sql, vars) = super::wire::parameters(sql, params, precision, true)?;
     let query = client.query(sql).bind(vars);
     let mut results = tokio::time::timeout(timeout, query.into_future())
         .await

@@ -643,12 +643,7 @@ impl<M: Searchable> Query<M> {
                 let text = engine::database::query(base.clone(), index, &self.filters, &[], &window)?;
                 let min_similarity = min_similarity.unwrap_or(semantic::DEFAULT_MIN_SIMILARITY);
                 let meaning = engine::database::semantic(base, &self.filters, vector, min_similarity, &window);
-                Prepared::Fused(Rankings {
-                    text: keys_of::<M>(&text.pluck(M::META.key).await?)?,
-                    text_weight: *text_weight,
-                    semantic: keys_of::<M>(&meaning.pluck(M::META.key).await?)?,
-                    semantic_weight: *semantic_weight,
-                })
+                Prepared::Fused(engine::database::hybrid(text, meaning, *text_weight, *semantic_weight).await?)
             }
             _ => Prepared::Database(Box::new(engine::database::query(
                 base,
@@ -661,36 +656,12 @@ impl<M: Searchable> Query<M> {
     }
 }
 
-/// What answers a search: the model query that the `database` engine runs, the two rankings of a
+/// What answers a search: the model query that the `database` engine runs, the fused keys of a
 /// hybrid search on the `database` engine, or an engine.
 enum Prepared<M> {
     Database(Box<Builder<M>>),
-    Fused(Rankings),
+    Fused(semantic::RankedKeys),
     Engine(Arc<dyn ErasedEngine>, Box<Search>),
-}
-
-/// A hybrid search's text and semantic keys on the `database` engine, best first, with their
-/// weights.
-struct Rankings {
-    text: Vec<Json>,
-    text_weight: f64,
-    semantic: Vec<Json>,
-    semantic_weight: f64,
-}
-
-impl Rankings {
-    /// The fused keys of `limit` results after `offset`, and how many fused results there are.
-    fn window(&self, offset: u64, limit: Option<u64>) -> Hits {
-        semantic::fuse(
-            &[(&self.text, self.text_weight), (&self.semantic, self.semantic_weight)],
-            offset,
-            limit,
-        )
-    }
-}
-
-fn keys_of<M: Model>(keys: &[M::Key]) -> Result<Vec<Json>> {
-    keys.iter().map(key_json::<M>).collect()
 }
 
 /// Load the models that `keys` name through `base`, in the order of `keys`. A key whose row is

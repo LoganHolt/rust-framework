@@ -86,9 +86,8 @@ pub(crate) struct Pool {
     sqlite_in_memory: bool,
     permits: Arc<Semaphore>,
     state: Mutex<PoolState>,
-    drained: Notify,
-    #[cfg(feature = "database-surrealdb")]
-    closing: Notify,
+    /// Wakes checked-out subscriptions on close and waiters once the pool drains.
+    shutdown: Notify,
 }
 
 impl Pool {
@@ -128,9 +127,7 @@ impl Pool {
                 in_flight_closes: 0,
                 closed: false,
             }),
-            drained: Notify::new(),
-            #[cfg(feature = "database-surrealdb")]
-            closing: Notify::new(),
+            shutdown: Notify::new(),
         });
 
         if !test_pinned
@@ -178,7 +175,7 @@ impl Pool {
             state.closed && state.checked_out == 0 && state.in_flight_closes == 0
         };
         if notify {
-            self.drained.notify_waiters();
+            self.shutdown.notify_waiters();
         }
     }
 
@@ -209,20 +206,17 @@ impl Pool {
             let mut state = self.state();
             state.closed = true;
             self.permits.close();
-            #[cfg(feature = "database-surrealdb")]
-            self.closing.notify_waiters();
             let conns: Vec<DriverConn> = state.idle.drain(..).map(|entry| entry.conn).collect();
             state.in_flight_closes += conns.len();
             conns
         };
         self.spawn_close(to_close);
-        self.drained.notify_waiters();
+        self.shutdown.notify_waiters();
     }
 
     async fn close(&self) {
         self.permits.close();
-        #[cfg(feature = "database-surrealdb")]
-        self.closing.notify_waiters();
+        self.shutdown.notify_waiters();
         loop {
             let (to_close, waiting) = {
                 let mut state = self.state();
@@ -236,7 +230,7 @@ impl Pool {
             if !waiting {
                 break;
             }
-            let notified = self.drained.notified();
+            let notified = self.shutdown.notified();
             {
                 let state = self.state();
                 if state.checked_out == 0 && state.in_flight_closes == 0 {
@@ -490,7 +484,7 @@ impl Lease {
     pub(super) fn pool_closing(&self) -> impl Future<Output = ()> + Send + use<> {
         let pool = Arc::clone(&self.pool);
         async move {
-            let closing = pool.closing.notified();
+            let closing = pool.shutdown.notified();
             if !pool.permits.is_closed() {
                 closing.await;
             }
@@ -597,7 +591,7 @@ impl Drop for Lease {
             self.pool.spawn_close(vec![conn]);
         }
         if notify {
-            self.pool.drained.notify_waiters();
+            self.pool.shutdown.notify_waiters();
         }
     }
 }
@@ -692,9 +686,8 @@ pub(super) struct Pools {
 
 impl Pools {
     pub(super) fn new(mode: Mode, config: &ConnectionConfig) -> Self {
-        // SurrealDB has no savepoints. A fresh store per test (including
-        // secondary connections) allows real commits without touching the
-        // application's database. A missing memory feature fails closed.
+        // SurrealDB has no savepoints. Give every test connection its own
+        // in-memory database so a commit can't reach the configured store.
         #[cfg(feature = "database-surrealdb")]
         let mode = if matches!(mode, Mode::Test { .. })
             && DriverOptions::detect_driver(&config.source) == Some(Driver::SurrealDb)
@@ -887,9 +880,10 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
             "database `max_connections` must be greater than zero",
         ));
     }
-    if config.time_precision > 6 {
+    let max_precision = if expected.is_surrealdb() { 9 } else { 6 };
+    if config.time_precision > max_precision {
         return Err(crate::error::fail(format!(
-            "database `time_precision` must be 6 or less, not {}: databases keep at most microseconds",
+            "database `time_precision` must be {max_precision} or less for {expected}, got {}",
             config.time_precision
         )));
     }

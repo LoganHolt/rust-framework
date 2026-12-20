@@ -1372,6 +1372,53 @@ async fn retry_batch_pushes_back_the_failed_jobs_of_batches_that_were_not_cancel
     assert_eq!(failed, Some(1), "the cancelled batch's failed job is kept");
 }
 
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test]
+async fn surrealdb_prunes_jobs_only_with_their_batch() -> laravel::Result<()> {
+    let app = application("surreal+mem://test/prune".into(), "database").await;
+    let old = dispatch(&app, queue::batch([item("first"), item("second")])).await;
+    let recent = dispatch(&app, queue::batch([item("third")])).await;
+    app.scope(async || {
+        let db = db::default_connection()?;
+        db.table("job_batches")
+            .filter(db::col("id").eq(old.to_string()))
+            .update(db::values! { finished_at: jiff::Timestamp::UNIX_EPOCH })
+            .await?;
+        db.query("DEFINE EVENT hold_jobs ON job_batch_jobs WHEN $event = 'DELETE' THEN { THROW 'held' }")
+            .statement()
+            .await
+    })
+    .await?;
+
+    app.command("queue:prune-batches").await.assert_failed();
+    app.scope(async || {
+        assert_eq!(db::table("job_batches").count().await?, 2);
+        assert_eq!(db::table("job_batch_jobs").count().await?, 3);
+        db::default_connection()?
+            .query("REMOVE EVENT hold_jobs ON job_batch_jobs")
+            .statement()
+            .await
+    })
+    .await?;
+
+    app.command("queue:prune-batches")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("1 finished batch deleted.");
+    app.scope(async || {
+        assert_eq!(
+            db::table("job_batches").pluck::<String>("id").await?,
+            [recent.to_string()]
+        );
+        assert_eq!(
+            db::table("job_batch_jobs").pluck::<String>("batch_id").await?,
+            [recent.to_string()]
+        );
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn prune_batches_deletes_old_batches_with_their_jobs() {
     let directory = crate::support::TempDir::new("queue-batches-prune");

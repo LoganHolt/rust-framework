@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use surrealdb::types::{AlreadyExistsError, AuthError, NotAllowedError, NotFoundError, QueryError, ValidationError};
 
 use super::super::{DatabaseError, ErrorKind, ServerError};
@@ -88,8 +90,12 @@ fn message(error: &surrealdb::Error, code: &str, kind: ErrorKind) -> String {
         if cause.is_thrown() {
             return cause.message().to_owned();
         }
-        if matches!(cause.validation_details(), Some(ValidationError::Parse)) {
-            return "SurrealQL parse error".into();
+        match cause.validation_details() {
+            Some(ValidationError::Parse) => return "SurrealQL parse error".into(),
+            Some(ValidationError::InvalidParameter { name }) if crate::db::surrealql::protected(name) => {
+                return format!("SurrealDB reserves `${name}`. Choose another variable name");
+            }
+            _ => {}
         }
         if cause.is_not_allowed() {
             return "SurrealDB denied this operation. Check the selected namespace, database and permissions".into();
@@ -109,16 +115,29 @@ fn message(error: &surrealdb::Error, code: &str, kind: ErrorKind) -> String {
     format!("SurrealDB rejected the request ({code})")
 }
 
+/// Identify a failed statement without including its text or changing a thrown message.
+pub(super) fn statement(error: surrealdb::Error, index: usize, count: usize) -> DatabaseError {
+    if count < 2 || error.is_thrown() {
+        return error.into();
+    }
+
+    let mut error = DatabaseError::from(error);
+    if let DatabaseError::Database(server) = &mut error {
+        let _ = write!(server.message, " (statement {})", index + 1);
+    }
+    error
+}
+
 /// A failed transaction marks other slots as cancelled or unexecuted. Report the
 /// earliest actual failure even when the server listed an earlier cancelled row.
 pub(super) fn check(results: &mut surrealdb::IndexedResults) -> Result<usize, DatabaseError> {
     let count = results.num_statements();
-    if let Some((_, error)) = results
+    if let Some((index, error)) = results
         .take_errors()
         .into_iter()
         .min_by_key(|(index, err)| (secondary(err), *index))
     {
-        return Err(error.into());
+        return Err(statement(error, index, count));
     }
     Ok(count)
 }

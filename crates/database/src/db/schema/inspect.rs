@@ -25,7 +25,6 @@ pub struct Table {
     /// that holds the table. On SQLite, it is `main`.
     pub schema: String,
     /// Whether the table stores SurrealDB graph edges.
-    #[cfg(feature = "database-surrealdb")]
     pub relation: bool,
 }
 
@@ -48,7 +47,6 @@ pub struct Column {
     pub comment: Option<String>,
     /// The field's SurrealDB `REFERENCE ON DELETE` action, such as `UNSET`.
     /// A reference can point to a record that doesn't exist.
-    #[cfg(feature = "database-surrealdb")]
     pub reference_on_delete: Option<String>,
 }
 
@@ -323,8 +321,8 @@ impl<'a> Schema<'a> {
             let driver = on.driver();
             let query = match driver {
                 #[cfg(feature = "database-surrealdb")]
-            Driver::SurrealDb => return Ok(Vec::new()),
-            Driver::Postgres => on
+                Driver::SurrealDb => return Ok(Vec::new()),
+                Driver::Postgres => on
                     .query(
                         "select c.conname as name, string_agg(la.attname, ',' order by k.ord) as columns, \
                          fn.nspname as foreign_schema, fc.relname as foreign_table, \
@@ -485,7 +483,6 @@ impl<'a> Schema<'a> {
             rows.iter()
                 .map(|row| {
                     Ok(Table {
-                        #[cfg(feature = "database-surrealdb")]
                         relation: false,
                         name: row.try_get("name")?,
                         schema: row.try_get("schema")?,
@@ -520,8 +517,12 @@ impl<'a> Schema<'a> {
             let driver = on.driver();
             let query = match driver {
                 #[cfg(feature = "database-surrealdb")]
-            Driver::SurrealDb => return surreal::columns(&mut on, &table, location).await.map_err(|error| error.at(location)),
-            Driver::Postgres => on
+                Driver::SurrealDb => {
+                    return surreal::columns(&mut on, &table, location)
+                        .await
+                        .map_err(|error| error.at(location));
+                }
+                Driver::Postgres => on
                     .query(
                         "select a.attname as name, format_type(a.atttypid, a.atttypmod) as type_name, \
                          (not a.attnotnull)::int as nullable, \
@@ -603,8 +604,12 @@ async fn indexes(
 ) -> Result<Vec<Index>> {
     let query = match driver {
         #[cfg(feature = "database-surrealdb")]
-            Driver::SurrealDb => return surreal::indexes(on, table, location).await.map_err(|error| error.at(location)),
-            Driver::Postgres => on
+        Driver::SurrealDb => {
+            return surreal::indexes(on, table, location)
+                .await
+                .map_err(|error| error.at(location));
+        }
+        Driver::Postgres => on
             .query(
                 "select ic.relname as name, (select string_agg(a.attname, ',' order by k.position) \
                  from unnest(i.indkey::int2[]) with ordinality as k(attnum, position) \
@@ -673,7 +678,6 @@ fn column(driver: Driver, row: &Row) -> Result<Column> {
     }
 
     Ok(Column {
-        #[cfg(feature = "database-surrealdb")]
         reference_on_delete: None,
         name: row.try_get("name")?,
         type_name: row.try_get("type_name")?,

@@ -92,7 +92,7 @@ impl Execution {
                     }))
                 };
                 probe.columns = vec![column(ColumnName::Star).into()];
-                // SurrealDB describes one table at a time with INFO FOR TABLE.
+                // `INFO FOR TABLE` describes one table at a time...
                 if self.connection.driver().is_surrealdb() && !select.joins.is_empty() {
                     let name = qualifiers.join(".");
                     let source = std::iter::once(&select.from)
@@ -476,7 +476,10 @@ impl QueryRef<'_> {
     }
 
     fn delete_rows(&self) -> impl Future<Output = Result<u64>> + use<> {
-        let query = self.prepare(Statement::Delete(self.select));
+        let query = self.prepare(Statement::Delete {
+            query: self.select,
+            returning_ids: false,
+        });
         async move { query.delete().await }
     }
 
@@ -1017,7 +1020,7 @@ impl Builder {
     ///
     /// MySQL updates the rows that conflict on any unique index, whatever `unique_by` names, and
     /// needs version 8.0.19 or later. PostgreSQL and SQLite need a unique index on exactly the
-    /// `unique_by` columns.
+    /// `unique_by` columns. On SurrealDB, a conflict on another unique key fails the write.
     ///
     /// # Errors
     /// Fails when `unique_by` or `updates` is empty, when the rows have different columns, or when
@@ -1106,7 +1109,7 @@ impl Builder {
     /// Insert one row and return the value of its integer key column, `column`.
     ///
     /// On PostgreSQL and SQLite, the insert reads the key with `returning`. On MySQL and MariaDB,
-    /// it reads the row's auto-increment value.
+    /// it reads the row's auto-increment value. On SurrealDB, it reads the record's integer key.
     ///
     /// ```no_run
     /// # async fn example() -> laravel::Result<()> {
@@ -1227,7 +1230,7 @@ impl<M> Builder<M> {
     }
 
     /// Update matching rows with `values` and return the first updated row as `T`, or `None` when
-    /// no row matched. Only PostgreSQL and SQLite support `UPDATE ... RETURNING`.
+    /// no row matched. PostgreSQL and SQLite use `RETURNING` and SurrealDB uses `RETURN`.
     #[track_caller]
     pub(super) fn update_returning_first<T: FromRow>(
         &self,
@@ -1310,7 +1313,7 @@ impl<M> Builder<M> {
 
     /// Resolve, compile, and bind. A failure becomes a query that returns the error when it runs.
     #[track_caller]
-    fn prepare(&self, statement: Statement<'_>) -> Query<'static> {
+    pub(super) fn prepare(&self, statement: Statement<'_>) -> Query<'static> {
         self.query_ref(self.call_site()).prepare(statement)
     }
 

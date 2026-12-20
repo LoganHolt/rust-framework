@@ -18,6 +18,7 @@
     - [Renaming and dropping indexes](#renaming-and-dropping-indexes)
 - [Foreign keys](#foreign-keys)
     - [Turning foreign key checks off](#turning-foreign-key-checks-off)
+- [SurrealDB records and relations](#surrealdb-records)
 - [Check constraints](#check-constraints)
 - [Vector columns](#vector-columns)
 - [Changing large tables](#changing-large-tables)
@@ -82,7 +83,9 @@ tx.schema()
 <a name="changing-tables"></a>
 ### Changing tables
 
-On [SurrealDB](database.md#surrealdb), Laravel creates `SCHEMAFULL` tables with `PERMISSIONS NONE`. Set the permissions your record users need in a migration. `table.id()` uses a sequence, nullable fields accept `NONE`, and JSON fields accept flexible objects, arrays, scalars, and `NULL`. The schema builder supports adding and dropping fields and indexes. Use native migrations for field type changes and table renames, including any backfill for existing records.
+On [SurrealDB](database.md#surrealdb), Laravel creates `SCHEMAFULL` tables with `PERMISSIONS NONE`. Set the permissions your record users need in a migration. `table.id()` uses a sequence, nullable fields accept `NONE`, and JSON fields accept flexible objects, arrays, scalars, and `NULL`. Use [native migrations](migrations.md) for type changes and renames, including any backfill for existing records.
+
+On SurrealDB, `drop_column` removes indexes that use the column before dropping the field. This requires a `SCHEMAFULL` table at compatibility level 4. On a schemaless table or an older compatibility level, `REMOVE FIELD` can leave existing values in place. Laravel rejects the change so you can write a migration that handles those records explicitly.
 
 To modify an existing table, call `alter` with the table name and a `Blueprint` closure. Defining columns inside `alter` adds them to the table, while methods such as `rename_column` and `drop_column` modify existing columns:
 
@@ -145,9 +148,9 @@ The schema builder provides methods for adding every common column type to your 
 | `enumeration(name, ["draft", "published"])` | Text restricted to the listed allowed values |
 | `set(name, values)` | A MySQL and MariaDB `set` |
 | `json`, `jsonb` | A JSON document. Only PostgreSQL distinguishes `jsonb` |
-| `date`, `time`, `time_tz` | A calendar date or a time of day. Only PostgreSQL stores the time zone of `time_tz` |
+| `date`, `time`, `time_tz` | A calendar date or a time of day. Only PostgreSQL stores the time zone of `time_tz`. On SurrealDB, use `time` for a time of day |
 | `date_time` | A wall-clock date and time without a time zone, such as an appointment at 9:00 wherever it takes place |
-| `timestamp` | A moment in time, which Laravel writes in UTC: `timestamp` on PostgreSQL, and `datetime` on MySQL, MariaDB, and SQLite |
+| `timestamp` | A moment in time, which Laravel writes in UTC. PostgreSQL uses `timestamp` and MySQL, MariaDB, SQLite, and SurrealDB use `datetime` |
 | `timestamps()` | Nullable `created_at` and `updated_at` timestamps |
 | `soft_deletes()` | A nullable `deleted_at` timestamp |
 | `timestamp_tz`, `timestamps_tz()`, `soft_deletes_tz()` | The same columns with a time zone: `timestamp with time zone` on PostgreSQL, and the same as `timestamp` on other databases |
@@ -372,17 +375,6 @@ Alongside `drop_index` and `drop_unique`, the blueprint provides `drop_full_text
 <a name="foreign-keys"></a>
 ## Foreign keys
 
-On SurrealDB, `table.record("author", "authors").nullable()` stores a typed link to the `authors` table. A link can point to a missing record, so the schema builder rejects SQL foreign keys on this driver. Check target existence in the transaction that writes the link. Use a [native migration](migrations.md) to specify `REFERENCE ON DELETE` behavior.
-
-To connect two existing records and store attributes on the connection, create a relation table. SurrealDB supplies the `in` and `out` fields and checks that both endpoints exist when you [save a relation](database.md#surrealdb-relations).
-
-```rust
-tx.schema().create("reviews", |table| {
-    table.relation("readers", "books");
-    table.integer("stars");
-}).await?;
-```
-
 Foreign key constraints enforce referential integrity across tables. Calling `constrained` infers the referenced table from the column name, so `user_id` automatically references `id` on `users`:
 
 ```rust
@@ -437,6 +429,33 @@ db::default_connection()?
 ```
 
 On PostgreSQL and SQLite, all foreign key references must be valid again before the transaction commits. SQLite verifies every reference at commit time, while PostgreSQL only defers checks for foreign keys created with `.deferrable()`.
+
+<a name="surrealdb-records"></a>
+## SurrealDB records and relations
+
+On [SurrealDB](database.md#surrealdb), use `record` for a link to a particular table or `any_record` for a link to any table. To track a link, call `reference_on_delete`. For example, a book can stay in the catalog when you delete its author.
+
+```rust
+use laravel::db::schema::ReferenceAction;
+
+tx.schema().create("books", |table| {
+    table.id();
+    table.string("title");
+    table.record("author", "authors").nullable().reference_on_delete(ReferenceAction::Unset);
+}).await?;
+```
+
+`Unset` removes the field and requires a nullable column. `Cascade` deletes the record that holds the link. `Reject` prevents deletion of the linked record. A [record reference](https://surrealdb.com/docs/reference/query-language/language-primitives/record-references) can point to a missing record. The schema builder therefore rejects `constrained` on SurrealDB. If the target must exist, enforce that condition when writing the link.
+
+To connect two existing records and store attributes on the connection, create a relation table. SurrealDB supplies the `in` and `out` fields and checks that both endpoints exist when you [save a relation](database.md#surrealdb-relations).
+
+```rust
+tx.schema().create("reviews", |table| {
+    table.relation("readers", "books");
+    table.integer("stars");
+    table.unique(["in", "out"]);
+}).await?;
+```
 
 <a name="check-constraints"></a>
 ## Check constraints
@@ -501,7 +520,7 @@ pub async fn migrate(db: &Connection) -> laravel::Result<()> {
 }
 ```
 
-PostgreSQL uses `CREATE INDEX CONCURRENTLY`. SurrealDB schedules the index build at commit. Laravel checks [the build status](https://surrealdb.com/docs/reference/query-language/statements/info) on the writer for up to five minutes. A failed build or a timeout leaves the definition in place. Inspect it with `INFO FOR INDEX`, correct conflicting rows, and use `REBUILD INDEX` or remove the index before retrying a migration.
+PostgreSQL uses `CREATE INDEX CONCURRENTLY`. SurrealDB schedules the index build at commit. Laravel checks [the build status](https://surrealdb.com/docs/reference/query-language/statements/info) on the writer for up to five minutes. A failed build or a timeout leaves the definition in place. Inspect it with `INFO FOR INDEX` and correct any conflicting rows. To rebuild an existing index, call `db.schema().rebuild_index("users", "users_last_seen_at_index").await?`. To rebuild it concurrently and wait for completion, use `rebuild_index_online` outside a transaction. If another process started the build, `db.schema().wait_for_index("users", "users_last_seen_at_index", Duration::from_secs(60)).await?` waits for the index without starting another build.
 
 On MySQL and MariaDB, chaining `.instant()` adds, modifies, or drops a column by updating only table metadata without copying rows. Chaining `.lock(..)` on a column, index, or foreign key caps the locking level allowed for the statement: `Lock::None` permits concurrent reads and writes, while `Lock::Shared` permits concurrent reads. If the database cannot perform the operation under those constraints, the statement fails instead of copying or locking the table. Other databases ignore both options:
 

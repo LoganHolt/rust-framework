@@ -22,22 +22,20 @@ use crate::db::Driver;
 /// Resolved, ready-to-connect options for one enabled driver.
 #[derive(Clone, Debug)]
 pub(crate) enum DriverOptions {
-    #[cfg(feature = "database-surrealdb")]
-    SurrealDb(super::surreal::Options),
     #[cfg(feature = "database-postgres")]
     Postgres(PostgresOptions),
     #[cfg(feature = "database-mysql")]
     MySql { options: MySqlOptions, mariadb: bool },
     #[cfg(feature = "database-sqlite")]
     Sqlite(SqliteOptions),
+    #[cfg(feature = "database-surrealdb")]
+    SurrealDb(super::surreal::Options),
 }
 
 impl DriverOptions {
     /// Returns the driver selected by `source`, without parsing URL parameters or checking host overrides.
     pub(crate) fn detect_driver(source: &Source) -> Option<Driver> {
         match source {
-            #[cfg(feature = "database-surrealdb")]
-            Source::SurrealDb(_) => Some(Driver::SurrealDb),
             #[cfg(feature = "database-postgres")]
             Source::Postgres(_) => Some(Driver::Postgres),
             #[cfg(feature = "database-mysql")]
@@ -46,17 +44,19 @@ impl DriverOptions {
             Source::MariaDb(_) => Some(Driver::MariaDb),
             #[cfg(feature = "database-sqlite")]
             Source::Sqlite(_) => Some(Driver::Sqlite),
+            #[cfg(feature = "database-surrealdb")]
+            Source::SurrealDb(_) => Some(Driver::SurrealDb),
             Source::Url(url) => match url.split_once(':').map(|(scheme, _)| scheme) {
                 #[cfg(feature = "database-postgres")]
                 Some("postgres" | "postgresql") => Some(Driver::Postgres),
-                #[cfg(feature = "database-surrealdb")]
-                Some(scheme) if super::surreal::Options::protocol(scheme).is_some() => Some(Driver::SurrealDb),
                 #[cfg(feature = "database-mysql")]
                 Some("mysql") => Some(Driver::MySql),
                 #[cfg(feature = "database-mysql")]
                 Some("mariadb") => Some(Driver::MariaDb),
                 #[cfg(feature = "database-sqlite")]
                 Some("sqlite") => Some(Driver::Sqlite),
+                #[cfg(feature = "database-surrealdb")]
+                Some(scheme) if super::surreal::Options::protocol(scheme).is_some() => Some(Driver::SurrealDb),
                 _ => None,
             },
             _ => None,
@@ -72,8 +72,6 @@ impl DriverOptions {
         };
 
         match driver {
-            #[cfg(feature = "database-surrealdb")]
-            Driver::SurrealDb => super::surreal::Options::resolve(source, base_path, host).map(Self::SurrealDb),
             #[cfg(feature = "database-postgres")]
             Driver::Postgres => {
                 let mut options = match source {
@@ -119,6 +117,8 @@ impl DriverOptions {
                 }
                 Ok(Self::Sqlite(options))
             }
+            #[cfg(feature = "database-surrealdb")]
+            Driver::SurrealDb => super::surreal::Options::resolve(source, base_path, host).map(Self::SurrealDb),
             #[cfg(not(all(
                 feature = "database-postgres",
                 feature = "database-mysql",
@@ -132,14 +132,14 @@ impl DriverOptions {
         match self {
             #[cfg(feature = "database-postgres")]
             Self::Postgres(_) => Driver::Postgres,
-            #[cfg(feature = "database-surrealdb")]
-            Self::SurrealDb(_) => Driver::SurrealDb,
             #[cfg(feature = "database-mysql")]
             Self::MySql { mariadb: true, .. } => Driver::MariaDb,
             #[cfg(feature = "database-mysql")]
             Self::MySql { mariadb: false, .. } => Driver::MySql,
             #[cfg(feature = "database-sqlite")]
             Self::Sqlite(_) => Driver::Sqlite,
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb(_) => Driver::SurrealDb,
         }
     }
 
@@ -157,17 +157,12 @@ impl DriverOptions {
     }
 
     /// Returns whether two sources target the same underlying driver engine (MySQL and MariaDB share one).
-    pub(crate) const fn same_backend(a: Driver, b: Driver) -> bool {
-        #[cfg(feature = "database-surrealdb")]
-        if matches!((a, b), (Driver::SurrealDb, Driver::SurrealDb)) {
-            return true;
-        }
-        matches!(
-            (a, b),
-            (Driver::Postgres, Driver::Postgres)
-                | (Driver::Sqlite, Driver::Sqlite)
-                | (Driver::MySql | Driver::MariaDb, Driver::MySql | Driver::MariaDb)
-        )
+    pub(crate) fn same_backend(a: Driver, b: Driver) -> bool {
+        a == b
+            || matches!(
+                (a, b),
+                (Driver::MySql, Driver::MariaDb) | (Driver::MariaDb, Driver::MySql)
+            )
     }
 
     /// The server and user the connection logs in to, and its password, which a password provider
@@ -179,8 +174,6 @@ impl DriverOptions {
             None => PasswordRequest::new(host, port, username),
         };
         match self {
-            #[cfg(feature = "database-surrealdb")]
-            Self::SurrealDb(options) => options.login(),
             #[cfg(feature = "database-postgres")]
             Self::Postgres(options) => Some((
                 login(
@@ -203,14 +196,14 @@ impl DriverOptions {
             )),
             #[cfg(feature = "database-sqlite")]
             Self::Sqlite(_) => None,
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb(options) => options.login(),
         }
     }
 
     /// The `host:port` or Unix socket path for error diagnostics (never includes credentials).
     pub(crate) fn endpoint_display(&self) -> Option<String> {
         match self {
-            #[cfg(feature = "database-surrealdb")]
-            Self::SurrealDb(options) => options.address(),
             #[cfg(feature = "database-postgres")]
             Self::Postgres(options) => Some(match &options.socket {
                 Some(socket) => socket.display().to_string(),
@@ -223,6 +216,8 @@ impl DriverOptions {
             }),
             #[cfg(feature = "database-sqlite")]
             Self::Sqlite(_) => None,
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb(options) => options.address(),
         }
     }
 }

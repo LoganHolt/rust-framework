@@ -51,6 +51,14 @@ impl Sql {
 #[derive(Clone, Copy)]
 pub(crate) enum Statement<'a> {
     Select(&'a Select),
+    /// Two ranked sets of keys for a hybrid search.
+    #[cfg(feature = "database-surrealdb")]
+    RankFusion {
+        text: &'a Select,
+        semantic: &'a Select,
+        limit: usize,
+        rank_constant: u32,
+    },
     /// `select exists(<query>) as "exists"`.
     Exists(&'a Select),
     Insert {
@@ -59,8 +67,7 @@ pub(crate) enum Statement<'a> {
         conflict: Conflict<'a>,
         returning: Returning<'a>,
     },
-    /// `insert into <table> (<columns>) <source>`. No columns means the source's columns fill the
-    /// table's columns in order.
+    /// A directed edge with bound endpoints.
     #[cfg(feature = "database-surrealdb")]
     Relate {
         from: &'a crate::db::RecordId,
@@ -68,6 +75,8 @@ pub(crate) enum Statement<'a> {
         to: &'a crate::db::RecordId,
         attributes: &'a Values,
     },
+    /// `insert into <table> (<columns>) <source>`. No columns means the source's columns fill the
+    /// table's columns in order.
     InsertSelect {
         table: &'a Source,
         columns: &'a [Expr],
@@ -78,7 +87,10 @@ pub(crate) enum Statement<'a> {
         values: &'a Values,
         returning: bool,
     },
-    Delete(&'a Select),
+    Delete {
+        query: &'a Select,
+        returning_ids: bool,
+    },
     /// On SQLite this deletes the rows. Resetting the table's sequence is a separate statement.
     Truncate(&'a Source),
 }
@@ -137,7 +149,11 @@ pub(crate) fn compile(driver: Driver, statement: Statement<'_>) -> Result<Sql> {
             values,
             returning,
         } => compiler.update(query, values, returning)?,
-        Statement::Delete(query) => compiler.delete(query)?,
+        Statement::Delete { query, returning_ids } => compiler.delete(query, returning_ids)?,
+        #[cfg(feature = "database-surrealdb")]
+        Statement::RankFusion { .. } => {
+            return Err(crate::error::fail("native rank fusion requires a SurrealDB connection"));
+        }
         Statement::Truncate(table) => compiler.truncate(table)?,
         #[cfg(feature = "database-surrealdb")]
         Statement::Relate { .. } => return Err(crate::error::fail("relate requires a SurrealDB connection")),
@@ -186,21 +202,12 @@ pub(crate) trait Parameters {
 
 impl Parameters for Vec<Value<'static>> {
     fn write(&mut self, driver: Driver, sql: &mut String, value: Value<'static>) {
-        match driver {
-            #[cfg(feature = "database-surrealdb")]
-            Driver::SurrealDb => {
-                self.push(value);
-                let _ = write!(sql, "$_p{}", self.len());
-            }
-            Driver::Postgres => {
-                self.push(widened(value));
-                let _ = write!(sql, "${}", self.len());
-            }
-            Driver::MySql | Driver::MariaDb | Driver::Sqlite => {
-                self.push(value);
-                sql.push('?');
-            }
-        }
+        self.push(if driver == Driver::Postgres {
+            widened(value)
+        } else {
+            value
+        });
+        driver.placeholder(sql, self.len());
     }
 }
 
@@ -385,6 +392,11 @@ impl Compiler<'_> {
 
     fn source(&mut self, source: &Source) -> Result<()> {
         match &source.0 {
+            SourceKind::Edge { from, to, .. } => {
+                return Err(crate::error::fail(format!(
+                    "the edge from `{from}` to `{to}` requires a SurrealDB connection"
+                )));
+            }
             SourceKind::Table { name, alias } => {
                 self.sql.push_str(&name.quoted(self.dialect.driver()));
                 if let Some(alias) = alias {
@@ -1579,7 +1591,7 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn delete(&mut self, query: &Select) -> Result<()> {
+    fn delete(&mut self, query: &Select, returning_ids: bool) -> Result<()> {
         single_table("delete", query)?;
         self.sql.push_str("delete ");
         // MySQL deletes from an aliased table only when the alias names the target...
@@ -1591,7 +1603,18 @@ impl Compiler<'_> {
         }
         self.sql.push_str("from ");
         self.table("delete", &query.from, true)?;
-        self.filter(" where ", &query.filter)
+        self.filter(" where ", &query.filter)?;
+        if returning_ids {
+            if !matches!(self.dialect, SqlDialect::Postgres | SqlDialect::Sqlite) {
+                return Err(crate::error::fail(format!(
+                    "{} can't return deleted IDs",
+                    self.dialect.driver()
+                )));
+            }
+            self.sql.push_str(" returning ");
+            self.identifier("id");
+        }
+        Ok(())
     }
 
     fn truncate(&mut self, table: &Source) -> Result<()> {
@@ -1610,6 +1633,9 @@ impl Compiler<'_> {
 
     /// The table a write changes. Only tables can be written.
     fn table(&mut self, statement: &str, source: &Source, alias: bool) -> Result<()> {
+        if matches!(source.0, SourceKind::Edge { .. }) {
+            return Err(crate::error::fail("writing edges requires a SurrealDB connection"));
+        }
         let SourceKind::Table {
             name,
             alias: table_alias,
@@ -1789,7 +1815,7 @@ fn search_mode_error(mode: &str, driver: &str) -> crate::Error {
 
 /// Updates and deletes change one table's filtered rows, so they reject every clause that would
 /// choose other rows.
-fn single_table(statement: &str, query: &Select) -> Result<()> {
+pub(super) fn single_table(statement: &str, query: &Select) -> Result<()> {
     match choosing_clause(query, false) {
         None => Ok(()),
         Some(clause) => Err(crate::error::fail(format!(

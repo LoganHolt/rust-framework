@@ -5,6 +5,7 @@ pub(super) mod compile;
 mod execute;
 mod expr;
 mod internals;
+mod maintenance;
 mod model;
 #[cfg(feature = "database-surrealdb")]
 mod relate;
@@ -719,9 +720,9 @@ impl<M> Builder<M> {
     /// `embedding`, and order them from most to least similar.
     ///
     /// The similarity is 1 minus the [cosine distance](Expr::cosine_distance), so a similarity of
-    /// 1 means the vectors point in the same direction. The query runs on PostgreSQL with the
-    /// pgvector extension and on MariaDB 11.7 or later. `embedding` must have as many dimensions as
-    /// the column. If it doesn't, PostgreSQL fails the query and MariaDB returns no rows.
+    /// 1 means the vectors point in the same direction. The query runs on PostgreSQL with
+    /// pgvector, MariaDB 11.7 or later, and SurrealDB. `embedding` must have as many dimensions
+    /// as the column. Otherwise PostgreSQL and SurrealDB fail the query and MariaDB returns no rows.
     ///
     /// ```
     /// use laravel::db;

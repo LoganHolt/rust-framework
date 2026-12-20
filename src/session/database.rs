@@ -7,7 +7,7 @@ use super::{Identity, SessionStore, Write};
 use crate::config::session::{Driver, Session as SessionConfig};
 use crate::container::Registrar;
 use crate::db::identifier::is_identifier_path;
-use crate::db::{self, Builder, DatabaseManager, Value, col, values};
+use crate::db::{self, Builder, BuilderInternals as _, DatabaseManager, Value, col, values};
 use crate::error::Result;
 use crate::foundation::ServiceProvider;
 
@@ -114,10 +114,12 @@ impl SessionStore for DatabaseStore {
     }
 
     async fn collect_garbage(&self, lifetime: Duration) -> Result<()> {
-        self.sessions()?
-            .filter(col("last_activity").lt(idle_since(lifetime)))
-            .delete()
-            .await?;
+        let expired = self.sessions()?.filter(col("last_activity").lt(idle_since(lifetime)));
+        if expired.driver()?.is_surrealdb() {
+            expired.delete_in_batches(128, Duration::from_secs(5)).await?;
+        } else {
+            expired.delete().await?;
+        }
 
         Ok(())
     }

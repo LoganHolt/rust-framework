@@ -567,7 +567,7 @@ let documents: Vec<Document> = db::table("documents")
     .await?;
 ```
 
-The embedding you search with must have as many dimensions as the column. For more control, `col("embedding").cosine_distance(...)` accepts either a string or a vector and returns an expression you may select, filter, and order by. To learn more about generating, caching, and querying embeddings, check out the [AI SDK guide](ai.md#querying-embeddings).
+The embedding you search with must have as many dimensions as the column. When you order by cosine distance, rows without an embedding sort last in either direction. For more control, `col("embedding").cosine_distance(...)` accepts either a string or a vector and returns an expression you may select, filter, and order by. To learn more about generating, caching, and querying embeddings, check out the [AI SDK guide](ai.md#querying-embeddings).
 
 <a name="ordering-grouping-limit-and-offset"></a>
 ## Ordering, grouping, limit, and offset
@@ -923,6 +923,23 @@ db::table("sessions").truncate().await?;
 `truncate` always empties the whole table, so calling it on a query with a filter, join, `having`, order, limit, or offset returns an error instead of running. Use `delete` to remove only the rows a query matches.
 
 On PostgreSQL, `truncate` also truncates tables with foreign keys that reference the target table. On SQLite, Laravel deletes the rows and resets the counter in one transaction, so any guards registered with `before_starting_transaction` apply.
+
+For maintenance that can resume after an interruption, use `delete_in_batches`. For example, you may want to delete up to 1,000 expired drafts in pages of 50, giving the entire task 30 seconds.
+
+```rust
+use std::time::Duration;
+use laravel::db::{self, col};
+
+let deleted = db::table("drafts")
+    .filter(col("expired").eq(true))
+    .limit(1000)
+    .delete_in_batches(50, Duration::from_secs(30))
+    .await?;
+```
+
+The table must have a primary key named `id`. Laravel reads each page of IDs in ascending order on the writer, then checks the filter again when deleting those rows. A draft renewed in the meantime survives. The limit counts the IDs read. The result counts the rows deleted.
+
+Outside a transaction each page commits separately. A timeout can leave the last page's outcome unknown. Run the same filtered query again to pick up the remaining rows. Choose smaller pages if events or cascading deletes perform additional writes. Use `delete` when the entire operation must succeed or fail together.
 
 <a name="connections-and-transactions"></a>
 ## Connections and transactions

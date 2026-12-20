@@ -513,7 +513,9 @@ fn param_oid_hint(value: &Value<'_>) -> Type {
         Value::Decimal(_) => Type::NUMERIC,
         Value::Uuid(_) => Type::UUID,
         #[cfg(feature = "database-surrealdb")]
-        Value::RecordId(_) => unreachable!("record IDs are rejected before preparing SQL"),
+        Value::RecordId(_) | Value::RecordIds(_) | Value::Surreal(_) => {
+            unreachable!("SurrealDB bindings are rejected before preparing SQL")
+        }
         Value::Text(_) | Value::Ulid(_) | Value::Json(_) | Value::Vector(_) => oid_unspecified(),
     }
 }

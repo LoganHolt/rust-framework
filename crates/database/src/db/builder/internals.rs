@@ -57,7 +57,7 @@ pub trait OrderInternals {
     fn column(&self) -> (Option<(&[String], &str)>, Direction);
 }
 
-/// Reads a query's clauses without building SQL from it.
+/// Reads and runs the queries the framework builds for its stores.
 pub trait BuilderInternals {
     /// The conditions of the query's `where` clause, which it ANDs together.
     fn filters(&self) -> &[Condition];
@@ -70,13 +70,40 @@ pub trait BuilderInternals {
     fn driver(&self) -> Result<Driver>;
 
     /// Update matching rows and return the first updated row as `T`, or `None` when no row
-    /// matched. Only PostgreSQL and SQLite support `UPDATE ... RETURNING`.
+    /// matched. Supported by PostgreSQL, SQLite, and SurrealDB.
     ///
     /// # Errors
     ///
     /// Fails when the driver doesn't support `UPDATE ... RETURNING`, when the query fails, or when
     /// the returned row doesn't map into `T`.
     fn update_returning_first<T: FromRow>(&self, values: Values) -> impl Future<Output = Result<Option<T>>> + Send;
+
+    /// Combine two rankings of `id` on the same connection by reciprocal rank, with the
+    /// newest key first when the scores tie.
+    #[cfg(feature = "database-surrealdb")]
+    #[track_caller]
+    fn rank_fusion(&self, semantic: &Builder, limit: usize, rank_constant: u32) -> crate::db::Query<'static> {
+        let text = self.untyped();
+        text.prepare(super::compile::Statement::RankFusion {
+            text: &text.select,
+            semantic: &semantic.select,
+            limit,
+            rank_constant,
+        })
+    }
+
+    /// Delete the related rows for each page of string IDs the database returns on deletion.
+    ///
+    /// # Errors
+    /// Fails when the driver can't return deleted IDs, a page fails, or deleting its related
+    /// rows fails. The failed page rolls back with its related rows.
+    #[track_caller]
+    fn prune_with<F: Future<Output = Result<()>> + Send>(
+        &self,
+        related: impl Fn(Vec<String>) -> F + Copy + Send + Sync,
+    ) -> impl Future<Output = Result<u64>> + Send {
+        self.untyped().prune_related(related)
+    }
 
     /// The same query as an untyped row query, dropping model eager loads so a subsystem can
     /// project columns for a subquery.

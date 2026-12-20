@@ -18,8 +18,8 @@ use crate::error::Result;
 /// How many jobs one `INSERT` adds at most, which keeps its bound values under every database's limit.
 const BULK_ROWS: usize = 500;
 
-// Workers can all read the same head job or batch counters before any
-// of them commits. Only retry an aborted snapshot, never the job itself.
+/// How many times to try a reservation or a batch update. SurrealDB workers can read the same
+/// job or counters before any of them commits, so a conflict retries the transaction.
 pub(crate) fn transaction_attempts(connection: &Connection) -> u32 {
     if connection.driver().is_surrealdb() { 16 } else { 1 }
 }
@@ -168,8 +168,8 @@ impl Table {
         }
     }
 
-    // SurrealQL has no SKIP LOCKED. Recheck the candidate and its attempt
-    // number during the write. A conflict retries the entire snapshot.
+    /// Reserve the first available job on SurrealDB. Without `SKIP LOCKED`, the update checks
+    /// that the job is still available and on the same attempt.
     async fn reserve_surreal(&self, connection: &Connection, queue: &str) -> Result<Option<Reserved>> {
         connection
             .transaction_with_attempts(transaction_attempts(connection), async |_| {
@@ -390,11 +390,11 @@ impl Failed {
     }
 
     pub(crate) async fn flush(&self, before: Option<Timestamp>) -> Result<u64> {
-        self.0
-            .clone()
-            .filter(before.map(|before| col("failed_at").lt(before)))
-            .delete()
-            .await
+        let jobs = self.0.clone().filter(before.map(|before| col("failed_at").lt(before)));
+        if before.is_some() && jobs.driver()?.is_surrealdb() {
+            return jobs.delete_in_batches(128, Duration::from_secs(30)).await;
+        }
+        jobs.delete().await
     }
 }
 

@@ -39,7 +39,6 @@ pub(crate) fn plan(driver: Driver, operation: &Operation) -> Result<Vec<Step>> {
     if driver.is_surrealdb() {
         return surreal::plan(operation);
     }
-    #[cfg(feature = "database-surrealdb")]
     if let Operation::Create(b) | Operation::Alter(b) = operation
         && b.options.relation.is_some()
     {
@@ -81,6 +80,8 @@ pub(crate) fn plan(driver: Driver, operation: &Operation) -> Result<Vec<Step>> {
                 ddl.sql(sql);
             }
         }
+        #[cfg(feature = "database-surrealdb")]
+        Operation::Surreal(_) => return Err(crate::error::fail("this schema change requires SurrealDB")),
         Operation::VectorExtension => match driver {
             SqlDialect::Postgres => ddl.sql("create extension if not exists vector".into()),
             SqlDialect::MySql | SqlDialect::MariaDb | SqlDialect::Sqlite => {
@@ -507,6 +508,11 @@ impl Ddl {
     }
 
     fn add_index(&mut self, blueprint: &Blueprint, index: &IndexDefinition) -> Result<()> {
+        if index.analyzer.is_some() {
+            return Err(crate::error::fail(
+                "named analyzers require a SurrealDB full-text index",
+            ));
+        }
         let name = match &index.name {
             Some(name) => name.clone(),
             None => index_name(&blueprint.table.to_string(), &index.columns, index.kind.suffix()),
@@ -852,8 +858,7 @@ impl Ddl {
                 Type::MacAddress => "varchar(17)".into(),
                 Type::Geometry => "geometry".into(),
                 Type::Geography => "geography(geometry, 4326)".into(),
-                #[cfg(feature = "database-surrealdb")]
-                Type::Record(_) => return Err(unsupported("PostgreSQL")),
+                Type::Record { .. } => return Err(unsupported("PostgreSQL")),
                 Type::Vector(dimensions) => format!("vector({dimensions})"),
             },
             SqlDialect::MySql | SqlDialect::MariaDb => match &column.kind {
@@ -915,8 +920,7 @@ impl Ddl {
                 Type::Geometry => "geometry".into(),
                 Type::Geography if self.dialect == SqlDialect::MariaDb => "geometry ref_system_id=4326".into(),
                 Type::Geography => "geometry srid 4326".into(),
-                #[cfg(feature = "database-surrealdb")]
-                Type::Record(_) => return Err(unsupported("MySQL and MariaDB")),
+                Type::Record { .. } => return Err(unsupported("MySQL and MariaDB")),
                 Type::Vector(dimensions) if self.dialect == SqlDialect::MariaDb => format!("vector({dimensions})"),
                 Type::Vector(_) => return Err(vector_error()),
             },
@@ -941,8 +945,7 @@ impl Ddl {
                 Type::Time { .. } => "time".into(),
                 Type::Binary { .. } => "blob".into(),
                 Type::Geometry | Type::Geography => "geometry".into(),
-                #[cfg(feature = "database-surrealdb")]
-                Type::Record(_) => return Err(unsupported("SQLite")),
+                Type::Record { .. } => return Err(unsupported("SQLite")),
                 Type::Vector(_) => return Err(vector_error()),
             },
         };

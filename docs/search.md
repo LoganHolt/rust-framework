@@ -580,7 +580,7 @@ How Laravel stores those vectors depends on your search engine:
 <a name="storing-embeddings-in-your-database"></a>
 #### Storing embeddings in your database
 
-On SurrealDB, the database engine computes cosine distance for rows with an embedding. Hybrid search uses Laravel's configured weights. For approximate nearest neighbors, see [indexed hybrid search](#surrealdb-hybrid-search).
+On SurrealDB, the database engine computes cosine distance for rows with an embedding. When both weights are equal, `hybrid` combines the text and vector matches in a single query using `search::rrf`. If you give one list more weight, Laravel combines the two lists using those weights. For approximate nearest neighbors, see [indexed hybrid search](#surrealdb-hybrid-search).
 
 If you're using the `database` engine, add a nullable `embedding` vector column with the same number of dimensions in a migration. Your model struct doesn't need a field for it:
 

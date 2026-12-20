@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use surrealdb::types::{RecordId as NativeId, RecordIdKey, ToSql};
 use uuid::Uuid;
 
-use super::{Decode, Nullable, Row, Value, driver::DriverRow};
+use super::{Decode, Nullable, Row, Value};
 use crate::error::fail;
 
 /// A SurrealDB record identity. A UUID and its string representation are distinct keys.
@@ -142,14 +142,12 @@ impl From<&&RecordId> for Value<'_> {
 
 impl Decode for RecordId {
     fn decode(row: &Row, index: usize) -> crate::Result<Self> {
-        match &row.0 {
-            DriverRow::SurrealDb(inner) => inner.decode_record_id(index),
-            #[cfg(any(
-                feature = "database-postgres",
-                feature = "database-mysql",
-                feature = "database-sqlite"
-            ))]
-            _ => Err(fail("record IDs require a SurrealDB connection")),
-        }
+        row.surreal()?.decode_record_id(index)
+    }
+}
+
+impl Decode for Vec<RecordId> {
+    fn decode(row: &Row, index: usize) -> crate::Result<Self> {
+        row.surreal()?.decode_record_ids(index)
     }
 }

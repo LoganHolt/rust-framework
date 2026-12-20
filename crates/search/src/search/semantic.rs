@@ -28,7 +28,7 @@ pub(crate) const DEFAULT_MIN_SIMILARITY: f64 = 0.4;
 pub(crate) const FUSED: usize = 1000;
 
 /// Damps reciprocal rank fusion, so the first few ranks don't outweigh the rest.
-const RANK_CONSTANT: f64 = 60.0;
+pub(crate) const RANK_CONSTANT: u32 = 60;
 
 type Embed = dyn Fn(Vec<String>) -> BoxFuture<'static, Result<Vec<Vector>>> + Send + Sync;
 
@@ -136,14 +136,26 @@ pub(crate) fn no_embedding_field(what: &str, model: &str) -> crate::Error {
     ))
 }
 
-/// The window of `limit` keys after `offset` among `rankings`, each a list of keys best first with
-/// how much it counts, fused by weighted reciprocal rank, and how many fused keys there are.
+/// The keys of a hybrid search in their fused order, at most [`FUSED`] keys.
+pub(crate) struct RankedKeys(pub(crate) Vec<Json>);
+
+impl RankedKeys {
+    /// The `limit` keys after `offset` and the total, even past the last page.
+    pub(crate) fn window(self, offset: u64, limit: Option<u64>) -> Hits {
+        let total = self.0.len() as u64;
+        let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+        let limit = limit.map_or(usize::MAX, |limit| usize::try_from(limit).unwrap_or(usize::MAX));
+        Hits::new(self.0.into_iter().skip(offset).take(limit).collect(), total)
+    }
+}
+
+/// Fuse the keys of the text and semantic matches by weighted reciprocal rank.
 ///
 /// Each ranking gives the key at rank `r`, counting from 1, `weight / (60 + r)`, and the keys with
 /// the highest sums come first, with ties newest key first. Each ranking counts its first
 /// [`FUSED`] keys, and a key that repeats within one ranking counts once. The fused list holds at
 /// most [`FUSED`] keys, so a window past them is empty and still reports the total.
-pub(crate) fn fuse(rankings: &[(&[Json], f64)], offset: u64, limit: Option<u64>) -> Hits {
+pub(crate) fn fuse(rankings: &[(&[Json], f64)]) -> RankedKeys {
     let mut scored: HashMap<String, (Json, f64)> = HashMap::new();
     for (ranking, weight) in rankings {
         let mut seen = HashSet::new();
@@ -154,7 +166,7 @@ pub(crate) fn fuse(rankings: &[(&[Json], f64)], offset: u64, limit: Option<u64>)
                 continue;
             }
             rank += 1.0;
-            scored.entry(text).or_insert_with(|| (key.clone(), 0.0)).1 += weight / (RANK_CONSTANT + rank);
+            scored.entry(text).or_insert_with(|| (key.clone(), 0.0)).1 += weight / (f64::from(RANK_CONSTANT) + rank);
         }
     }
     let mut keys: Vec<(Json, f64)> = scored.into_values().collect();
@@ -165,14 +177,7 @@ pub(crate) fn fuse(rankings: &[(&[Json], f64)], offset: u64, limit: Option<u64>)
             .then_with(|| compare_keys(b, a))
     });
     keys.truncate(FUSED);
-    let total = keys.len() as u64;
-    let offset = usize::try_from(offset).unwrap_or(usize::MAX);
-    let limit = limit.map_or(usize::MAX, |limit| usize::try_from(limit).unwrap_or(usize::MAX));
-
-    Hits::new(
-        keys.into_iter().skip(offset).take(limit).map(|(key, _)| key).collect(),
-        total,
-    )
+    RankedKeys(keys.into_iter().map(|(key, _)| key).collect())
 }
 
 /// Order two keys of one model: numbers by value, and other keys by their text.

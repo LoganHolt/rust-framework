@@ -1,5 +1,5 @@
-//! Native SurrealQL. Bind data, including record identities, separately from
-//! identifiers. Never translate a feature to syntax with weaker semantics.
+//! Compile the query builder's statements into SurrealQL and bindings. A record ID binds
+//! as one value, including its table.
 
 use super::*;
 use crate::db::RecordId;
@@ -13,6 +13,25 @@ pub(super) fn compile(statement: Statement<'_>) -> Result<Sql> {
     let mut compiler = Surreal::new(&mut bindings, Some(&mut pending_vectors));
     match statement {
         Statement::Select(query) => compiler.select(query, false)?,
+        Statement::RankFusion {
+            text,
+            semantic,
+            limit,
+            rank_constant,
+        } => {
+            // Keep both lists until we've broken ties at the limit by key...
+            compiler
+                .sql
+                .push_str("SELECT id FROM (SELECT id, rrf_score FROM search::rrf([(");
+            compiler.select(text, false)?;
+            compiler.sql.push_str("), (");
+            compiler.select(semantic, false)?;
+            let _ = write!(
+                compiler.sql,
+                ")], {}, {rank_constant}) ORDER BY rrf_score DESC, id DESC LIMIT {limit})",
+                limit.saturating_mul(2)
+            );
+        }
         Statement::Exists(query) => {
             compiler.sql.push_str("RETURN ");
             compiler.exists(query)?;
@@ -67,11 +86,15 @@ pub(super) fn compile(statement: Statement<'_>) -> Result<Sql> {
                 compiler.sql.push_str(" RETURN VALUE 1");
             }
         }
-        Statement::Delete(query) => {
+        Statement::Delete { query, returning_ids } => {
             single_table("delete", query)?;
             compiler.write_table("DELETE ", &query.from)?;
             compiler.filter(&query.filter)?;
-            compiler.sql.push_str(" RETURN VALUE 1");
+            compiler.sql.push_str(if returning_ids {
+                " RETURN VALUE $before.id"
+            } else {
+                " RETURN VALUE 1"
+            });
         }
         Statement::Truncate(source) => {
             compiler.write_table("DELETE ", source)?;
@@ -102,6 +125,7 @@ fn unsupported(operation: &str) -> crate::Error {
 struct Table {
     name: Option<String>,
     alias: Option<String>,
+    endpoints: Option<(&'static str, &'static str)>,
 }
 
 impl Table {
@@ -110,14 +134,31 @@ impl Table {
             SourceKind::Table { name, alias } if name.schema.is_none() && !name.name.is_empty() => Ok(Self {
                 name: Some(name.name.clone()),
                 alias: alias.clone(),
+                endpoints: None,
+            }),
+            SourceKind::Edge { table, from, to } => Ok(Self {
+                name: Some((*table).to_owned()),
+                alias: None,
+                endpoints: Some((from, to)),
             }),
             SourceKind::Table { .. } => Err(unsupported("empty or schema-qualified table names")),
             SourceKind::Subquery { alias, .. } => Ok(Self {
                 name: None,
                 alias: Some(alias.clone()),
+                endpoints: None,
             }),
             SourceKind::Union { .. } => Err(unsupported("unions")),
             SourceKind::Raw(_) => Ok(Self::default()),
+        }
+    }
+
+    /// The table to bind a scalar key to when this column holds a record ID.
+    fn record_table(&self, column: &str) -> Option<&str> {
+        match column {
+            "id" => self.name.as_deref(),
+            "in" => self.endpoints.map(|(from, _)| from),
+            "out" => self.endpoints.map(|(_, to)| to),
+            _ => None,
         }
     }
 
@@ -130,8 +171,7 @@ impl Table {
 struct Scope {
     base: Table,
     joined: Vec<Table>,
-    // MATCHES references are local to a SELECT. A score can appear in
-    // the projection before its corresponding predicate in the WHERE.
+    /// The `MATCHES` references in this select. Its scores can precede the matches in `WHERE`.
     matches: Vec<(ColumnRef, String)>,
 }
 
@@ -226,8 +266,7 @@ impl<'a> Surreal<'a> {
         if let Some(binding) = self.scope.resolve(qualifier) {
             return Ok(binding);
         }
-        // Aliases shadow their original names. A self-relation can refer to
-        // the outer table even when both sources read the same records.
+        // An alias lets a self-relation refer to the outer table by its original name...
         if let Some((table, field)) = self.parents.last().and_then(|p| p.resolve(qualifier)) {
             return Ok((table, format!("$parent.{field}")));
         }
@@ -258,9 +297,9 @@ impl<'a> Surreal<'a> {
 
     fn id_table(&self, expr: &Expr) -> Result<Option<String>> {
         if let ExprKind::Column(column) = &expr.0
-            && column.named() == Some("id")
+            && let Some(name @ ("id" | "in" | "out")) = column.named()
         {
-            return Ok(self.resolve(column)?.0.name.clone());
+            return Ok(self.resolve(column)?.0.record_table(name).map(str::to_owned));
         }
         Ok(None)
     }
@@ -371,15 +410,13 @@ impl<'a> Surreal<'a> {
             self.group(&query.having, " AND ")?;
             self.sql.push_str(") AS __laravel_having");
         }
-        // ORDER BY accepts field paths but not arbitrary expressions. Project
-        // computed terms and omit them from the result, even for wildcard reads.
+        // `ORDER BY` needs field paths, so select computed terms and omit them from the result...
         let mut extra = Vec::new();
         if query.columns.is_empty() || query.columns.iter().any(|c| is_star(&c.expr)) {
             extra.extend((0..query.joins.len()).map(|i| format!("__laravel_join_{i}")));
         }
         if !value {
-            // SurrealQL requires the grouping paths in the projection, even
-            // when the caller only wants to count the groups.
+            // SurrealQL needs each grouping column in the select, even to count the groups...
             for (i, group) in query.group_by.iter().enumerate() {
                 let name = format!("__laravel_group_{i}");
                 self.sql.push_str(", ");
@@ -402,6 +439,10 @@ impl<'a> Surreal<'a> {
                 }
                 self.sql.push_str(", ");
                 self.expr(&order.expr)?;
+                // NONE sorts first in ascending order. Keep missing embeddings last in both directions...
+                if matches!(order.expr.0, ExprKind::CosineDistance(..)) && order.direction == Direction::Asc {
+                    self.sql.push_str(" ?? math::INFINITY");
+                }
                 self.sql.push_str(" AS ");
                 self.ident(&name);
                 extra.push(name);
@@ -418,9 +459,10 @@ impl<'a> Surreal<'a> {
         match &query.from.0 {
             SourceKind::Table { name, .. } if !query.joins.is_empty() => self.joins(&name.name, query)?,
             SourceKind::Table { name, .. } => self.ident(&name.name),
+            SourceKind::Edge { table, .. } if !query.joins.is_empty() => self.joins(table, query)?,
+            SourceKind::Edge { table, .. } => self.ident(table),
             SourceKind::Subquery { query, .. } => {
-                // Keep the outer filter from being pushed into the array
-                // projection. That optimization fails on 4.1.2 (stale IR id).
+                // SurrealDB 4.1.2 loses the row number if it pushes this filter into the subquery...
                 if let Some(index) = query
                     .columns
                     .iter()
@@ -520,6 +562,7 @@ impl<'a> Surreal<'a> {
             };
             let source = match &join.source.0 {
                 SourceKind::Table { name, .. } => crate::db::identifier::quote(DRIVER, &name.name),
+                SourceKind::Edge { table, .. } => crate::db::identifier::quote(DRIVER, table),
                 SourceKind::Subquery { query, .. } => {
                     let _ = write!(self.sql, "LET $_right_{i} = (");
                     self.select(query, false)?;
@@ -655,8 +698,7 @@ impl<'a> Surreal<'a> {
             }
             ExprKind::CosineDistance(left, right) => {
                 let old = std::mem::replace(&mut self.for_query, true);
-                // Rows waiting for an embedding have no distance. SurrealDB
-                // raises a type error if either null reaches its vector functions.
+                // A row waiting for its embedding would pass a null to the distance function...
                 self.sql.push_str("(IF ");
                 self.present(left)?;
                 self.sql.push_str(" { vector::distance::cosine(");
@@ -693,7 +735,7 @@ impl<'a> Surreal<'a> {
         match kind {
             Aggregate::Count if is_star(expr) => self.sql.push_str("count()"),
             Aggregate::Count => {
-                // count(field) counts truthy values, skipping zero and false.
+                // `count(field)` skips zero and false too...
                 self.sql.push_str("count(");
                 self.present(expr)?;
                 self.sql.push(')');
@@ -761,8 +803,8 @@ impl<'a> Surreal<'a> {
         self.predicate(condition, false)
     }
 
-    // Push negation down to the comparison. Negating a whole presence
-    // check would let a missing value match e.g. !col("due_at").is_past().
+    /// Negate the comparison itself. Negating the check for a missing value as well would
+    /// let a missing date match `!col("due_at").is_past()`.
     fn predicate(&mut self, condition: &Condition, negated: bool) -> Result<()> {
         self.sql.push('(');
         match &condition.0 {
@@ -780,7 +822,7 @@ impl<'a> Surreal<'a> {
                 }
             }
             ConditionKind::Distinct(a, b) => {
-                // SQL treats two absent operands as equal for IS NOT DISTINCT FROM.
+                // `IS NOT DISTINCT FROM` treats two missing values as equal...
                 if !negated {
                     self.sql.push('!');
                 }
@@ -874,8 +916,7 @@ impl<'a> Surreal<'a> {
                 self.sql.push(']');
             }
             List::Subquery(query) => {
-                // A Laravel foreign key is usually scalar. Turn those values
-                // into IDs while preserving a native link's table.
+                // Turn scalar keys into record IDs, keeping each native link's own table...
                 let table = self
                     .id_table(expr)?
                     .filter(|_| !query.columns.first().is_some_and(|c| is_id(&c.expr)));
@@ -895,8 +936,8 @@ impl<'a> Surreal<'a> {
         Ok(())
     }
 
-    // Object containment compares a subset of keys. Bind the names too,
-    // so dots, quotes and brackets in a JSON key remain ordinary data.
+    /// Compare a subset of an object's keys. Binding the names keeps dots, quotes and
+    /// brackets in a key from becoming part of the query.
     fn contains(&mut self, item: &serde_json::Value, depth: usize) -> Result<()> {
         if depth > 32 {
             return Err(unsupported("JSON containment deeper than 32 levels"));
@@ -981,8 +1022,7 @@ impl<'a> Surreal<'a> {
             self.sql.push_str("false");
             return Ok(());
         }
-        // NONE sorts before the lower bound of a range and also satisfies
-        // !=. Only ordinary equality with a known value needs no guard.
+        // `NONE` sorts before a range's lower bound and satisfies `!=`...
         if !matches!(op, Operator::Eq) || !(left.is_value() || right.is_value()) {
             for expr in [left, right] {
                 if expr.is_value() || is_id(expr) {
@@ -1002,8 +1042,7 @@ impl<'a> Surreal<'a> {
     fn comparison(&mut self, left: &Expr, op: Operator, right: &Expr) -> Result<()> {
         if matches!(left.0, ExprKind::Column(_)) && matches!(right.0, ExprKind::Column(_)) {
             if is_id(left) != is_id(right) && matches!(op, Operator::Eq | Operator::Ne) {
-                // A foreign key may hold either an ordinary Laravel scalar or a
-                // native record link. Keep the latter table-qualified.
+                // A foreign key may hold the full record ID or just its key...
                 let (id, other) = if is_id(left) { (left, right) } else { (right, left) };
                 self.expr(other)?;
                 self.sql.push_str(if matches!(op, Operator::Eq) {
@@ -1092,8 +1131,8 @@ impl<'a> Surreal<'a> {
             let field = match target {
                 Target::Column(column) => {
                     let name = assigned_name(column)?;
-                    if name == "id" {
-                        return Err(unsupported("changing a record's identity"));
+                    if self.scope.base.record_table(name).is_some() {
+                        return Err(unsupported("changing a record's identity or an edge's endpoints"));
                     }
                     self.column(column)?;
                     Some(name)
@@ -1127,8 +1166,8 @@ impl<'a> Surreal<'a> {
                 continue;
             }
             self.sql.push_str(" = ");
-            // ON DUPLICATE KEY has no target clause. Verify the exact key before
-            // the first assignment, while the existing record is still intact.
+            // `ON DUPLICATE KEY` can match any unique index, so check the requested key...
+            // before the first assignment changes the record...
             if index == 0 && !unique_by.is_empty() {
                 self.sql.push_str("IF ");
                 for (i, key) in unique_by.iter().enumerate() {
@@ -1162,14 +1201,13 @@ impl<'a> Surreal<'a> {
         conflict: Conflict<'_>,
         returning: Returning<'_>,
     ) -> Result<()> {
-        self.write_table(
-            if matches!(conflict, Conflict::Ignore) {
-                "INSERT IGNORE INTO "
-            } else {
-                "INSERT INTO "
-            },
-            source,
-        )?;
+        let prefix = match (&source.0, &conflict) {
+            (SourceKind::Edge { .. }, Conflict::Fail) => "INSERT RELATION INTO ",
+            (SourceKind::Edge { .. }, _) => return Err(unsupported("upserts on relation tables")),
+            (_, Conflict::Ignore) => "INSERT IGNORE INTO ",
+            _ => "INSERT INTO ",
+        };
+        self.write_table(prefix, source)?;
         self.sql.push_str(" [");
         self.for_query = false;
         for (i, row) in rows.iter().enumerate() {
@@ -1191,12 +1229,8 @@ impl<'a> Surreal<'a> {
                 self.separator(j);
                 self.ident(name);
                 self.sql.push_str(": ");
-                if name == "id" {
-                    let table = self.scope.base.name.clone();
-                    self.operand(table.as_deref(), value)?;
-                } else {
-                    self.expr(value)?;
-                }
+                let table = self.scope.base.record_table(name).map(str::to_owned);
+                self.operand(table.as_deref(), value)?;
             }
             self.sql.push('}');
         }

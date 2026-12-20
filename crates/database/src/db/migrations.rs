@@ -238,10 +238,9 @@ impl<'m> Migrator<'m> {
         Ok(!self.ran().await?.is_empty())
     }
 
-    /// Load a schema dump, which creates the `migrations` table and records the migrations it
-    /// squashed, so drop the table first.
+    /// Load a schema dump, replacing the `migrations` table with the migrations it squashed.
     pub async fn load_schema(&self, dump: &schema_dump::SchemaFile) -> Result<()> {
-        // SurrealDB replaces the ledger inside the restore transaction.
+        // SurrealDB drops the empty table inside the transaction that loads the dump...
         if !self.connection.driver().is_surrealdb() && self.table_exists().await? {
             schema_dump::validate(&self.connection, dump).await?;
             self.connection.schema().drop("migrations").await?;
@@ -333,7 +332,6 @@ impl<'m> Migrator<'m> {
 }
 
 async fn record(tx: &mut Transaction<'_>, name: &str, batch: i64) -> Result<()> {
-    #[cfg(feature = "database-surrealdb")]
     if tx.driver().is_surrealdb() {
         crate::db::query!(
             tx,

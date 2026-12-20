@@ -42,8 +42,7 @@ pub struct Blueprint {
 /// Options that apply to the table itself.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TableOptions {
-    #[cfg(feature = "database-surrealdb")]
-    pub(crate) relation: Option<(TableName, TableName)>,
+    pub(crate) relation: Option<Box<(TableName, TableName)>>,
     pub(crate) temporary: bool,
     pub(crate) engine: Option<String>,
     pub(crate) charset: Option<String>,
@@ -236,7 +235,8 @@ impl Blueprint {
         self.column(name, Type::Set(values.into_columns()))
     }
 
-    /// Add a JSON column, which is `json` on PostgreSQL, MySQL, and MariaDB, and `text` on SQLite.
+    /// Add a JSON column. PostgreSQL, MySQL, and MariaDB use `json`, SQLite uses `text`, and
+    /// SurrealDB uses a flexible field that accepts JSON values.
     pub fn json(&mut self, name: impl Into<String>) -> &mut ColumnDefinition {
         self.column(name, Type::Json)
     }
@@ -279,8 +279,8 @@ impl Blueprint {
         )
     }
 
-    /// Add a time of day column with a time zone on PostgreSQL. On other databases, it is the same
-    /// as [`Self::time`].
+    /// Add a time of day column with a time zone on PostgreSQL. MySQL, MariaDB, and SQLite use
+    /// [`Self::time`]. SurrealDB rejects a time with a time zone.
     pub fn time_tz(&mut self, name: impl Into<String>) -> &mut ColumnDefinition {
         self.column(
             name,
@@ -296,7 +296,7 @@ impl Blueprint {
     ///
     /// It is `timestamp without time zone` on PostgreSQL, and `datetime` on MySQL and MariaDB, whose
     /// `timestamp` type ends in 2038 and converts values through the session's time zone, and on
-    /// SQLite. Laravel writes times to them in UTC and reads them back in UTC.
+    /// SQLite and SurrealDB. Laravel writes times to them in UTC and reads them back in UTC.
     pub fn timestamp(&mut self, name: impl Into<String>) -> &mut ColumnDefinition {
         self.column(
             name,
@@ -384,13 +384,14 @@ impl Blueprint {
         )
     }
 
-    /// Add a UUID column, which is `uuid` on PostgreSQL and MariaDB, `char(36)` on MySQL, and text
-    /// on SQLite.
+    /// Add a UUID column. PostgreSQL, MariaDB, and SurrealDB use `uuid`, MySQL uses `char(36)`,
+    /// and SQLite uses text.
     pub fn uuid(&mut self, name: impl Into<String>) -> &mut ColumnDefinition {
         self.column(name, Type::Uuid)
     }
 
-    /// Add a ULID column, which is `char(26)`, `varchar(26)` on PostgreSQL, or text on SQLite.
+    /// Add a ULID column. MySQL and MariaDB use `char(26)`, PostgreSQL uses `varchar(26)`,
+    /// SQLite uses text, and SurrealDB checks the length of the string.
     pub fn ulid(&mut self, name: impl Into<String>) -> &mut ColumnDefinition {
         self.column(name, Type::Ulid)
     }
@@ -433,18 +434,33 @@ impl Blueprint {
         self.column(name, Type::Geography)
     }
 
-    /// Create a SurrealDB relation table with enforced endpoints. Declare
-    /// only the extra attributes. SurrealDB supplies `in` and `out`.
-    #[cfg(feature = "database-surrealdb")]
+    /// Create a SurrealDB relation table from one table to another. SurrealDB adds the
+    /// `in` and `out` columns and requires both records to exist.
     pub fn relation(&mut self, from: &str, to: &str) {
-        self.options.relation = Some((TableName::parse(from), TableName::parse(to)));
+        self.options.relation = Some(Box::new((TableName::parse(from), TableName::parse(to))));
     }
 
-    /// Add a typed SurrealDB record link. The value must name `table`,
-    /// but the referenced record need not exist.
-    #[cfg(feature = "database-surrealdb")]
+    /// Add a SurrealDB record link to `table`. The link must name the table, but the
+    /// record it links to needn't exist.
     pub fn record(&mut self, name: impl Into<String>, table: &str) -> &mut ColumnDefinition {
-        self.column(name, Type::Record(TableName::parse(table)))
+        self.column(
+            name,
+            Type::Record {
+                table: Some(Box::new(TableName::parse(table))),
+                on_delete: None,
+            },
+        )
+    }
+
+    /// Add a SurrealDB record link that can point to any table.
+    pub fn any_record(&mut self, name: impl Into<String>) -> &mut ColumnDefinition {
+        self.column(
+            name,
+            Type::Record {
+                table: None,
+                on_delete: None,
+            },
+        )
     }
 
     /// Add a vector column that holds an embedding of `dimensions` floats.
@@ -593,7 +609,7 @@ impl Blueprint {
         self.options.collation = Some(collation.into());
     }
 
-    /// Set a comment on the table, on PostgreSQL, MySQL, and MariaDB.
+    /// Set a comment on the table, on PostgreSQL, MySQL, MariaDB, and SurrealDB.
     pub fn comment(&mut self, comment: impl Into<String>) {
         self.options.comment = Some(comment.into());
     }
@@ -829,6 +845,27 @@ impl ColumnDefinition {
         }
     }
 
+    /// Track a SurrealDB record link and set what happens when the linked record is deleted.
+    /// Use [`ReferenceAction::Unset`] only on a nullable column.
+    ///
+    /// ```no_run
+    /// # async fn example(db: &laravel::db::Connection) -> laravel::Result<()> {
+    /// use laravel::db::schema::ReferenceAction;
+    ///
+    /// db.schema().create("posts", |table| {
+    ///     table.id();
+    ///     table.record("author", "users").nullable().reference_on_delete(ReferenceAction::Unset);
+    /// }).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn reference_on_delete(&mut self, action: ReferenceAction) -> &mut Self {
+        let Type::Record { on_delete, .. } = &mut self.kind else {
+            return self.misused("reference_on_delete");
+        };
+        *on_delete = Some(action);
+        self
+    }
+
     fn misused(&mut self, modifier: &str) -> &mut Self {
         if self.misuse.is_none() {
             self.misuse = Some(format!(
@@ -919,7 +956,8 @@ impl ColumnDefinition {
         self
     }
 
-    /// Set the first value of an auto-incrementing column, on PostgreSQL, MySQL, and MariaDB.
+    /// Set the first value of an auto-incrementing column, on PostgreSQL, MySQL, MariaDB,
+    /// and SurrealDB.
     pub const fn starting_value(&mut self, value: u64) -> &mut Self {
         self.starting_value = Some(value);
         self
@@ -966,7 +1004,7 @@ impl ColumnDefinition {
         self
     }
 
-    /// Set a comment on the column, on PostgreSQL, MySQL, and MariaDB.
+    /// Set a comment on the column, on PostgreSQL, MySQL, MariaDB, and SurrealDB.
     pub fn comment(&mut self, comment: impl Into<String>) -> &mut Self {
         self.comment = Some(comment.into());
         self
@@ -1158,8 +1196,10 @@ pub(crate) enum Type {
     MacAddress,
     Geometry,
     Geography,
-    #[cfg(feature = "database-surrealdb")]
-    Record(TableName),
+    Record {
+        table: Option<Box<TableName>>,
+        on_delete: Option<ReferenceAction>,
+    },
     Vector(u32),
 }
 
@@ -1223,8 +1263,8 @@ impl Type {
             Self::MacAddress => "mac_address",
             Self::Geometry => "geometry",
             Self::Geography => "geography",
-            #[cfg(feature = "database-surrealdb")]
-            Self::Record(_) => "record",
+            Self::Record { table: Some(_), .. } => "record",
+            Self::Record { table: None, .. } => "any_record",
             Self::Vector(_) => "vector",
         }
     }
@@ -1237,6 +1277,7 @@ pub struct IndexDefinition {
     pub(crate) columns: Vec<String>,
     pub(crate) name: Option<String>,
     pub(crate) language: Option<String>,
+    pub(crate) analyzer: Option<String>,
     pub(crate) algorithm: Option<String>,
     pub(crate) online: bool,
     pub(crate) lock: Option<Lock>,
@@ -1273,6 +1314,7 @@ impl IndexDefinition {
             columns,
             name: None,
             language: None,
+            analyzer: None,
             algorithm: None,
             online: false,
             lock: None,
@@ -1285,7 +1327,15 @@ impl IndexDefinition {
         self
     }
 
-    /// Set the PostgreSQL text search configuration of a full-text index. The default is `english`.
+    /// Use a named SurrealDB analyzer for this full-text index.
+    /// Define it with `Schema::create_analyzer` before creating the index.
+    pub fn analyzer(&mut self, name: impl Into<String>) -> &mut Self {
+        self.analyzer = Some(name.into());
+        self
+    }
+
+    /// Set the PostgreSQL text search configuration or SurrealDB stemming language of a full-text index.
+    /// The default on PostgreSQL is `english`. On SurrealDB, the default analyzer doesn't stem words.
     ///
     /// Pass the same configuration to [`Search::language`](crate::db::Search::language) so that
     /// searches use the index.
@@ -1444,6 +1494,17 @@ pub(crate) enum Deferral {
     Deferrable,
     /// When the transaction commits.
     InitiallyDeferred,
+}
+
+/// What a SurrealDB reference does when the linked record is deleted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReferenceAction {
+    /// Delete the record that holds the link.
+    Cascade,
+    /// Remove the field that holds the link.
+    Unset,
+    /// Refuse to delete the linked record.
+    Reject,
 }
 
 /// What a foreign key does to a row when the row it references is deleted or its key changes.

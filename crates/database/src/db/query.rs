@@ -19,7 +19,7 @@ use crate::{Error, Result};
 use super::builder::{PendingVector, vector_text};
 #[cfg(any(feature = "database-mysql", feature = "database-sqlite"))]
 use super::driver::LastInsertId;
-use super::driver::{DatabaseError, DriverConn, DriverResult};
+use super::driver::{DatabaseError, DriverConn, DriverResult, Parameters};
 use super::pools::Lease;
 use super::routing::RoutingState;
 use super::transaction::{Holder, Locked, Pinned, State};
@@ -92,7 +92,7 @@ impl QueryOp {
         &self,
         conn: &mut DriverConn,
         sql: &str,
-        params: &[Value<'static>],
+        params: &Parameters,
         precision: u8,
         in_tx: bool,
     ) -> std::result::Result<QueryOutput, DatabaseError> {
@@ -152,7 +152,7 @@ impl Session {
         &mut self,
         info: &QueryInfo,
         sql: &str,
-        params: &[Value<'static>],
+        params: &Parameters,
         precision: u8,
         op: &QueryOp,
     ) -> Result<QueryOutput> {
@@ -319,7 +319,7 @@ impl TextEmbedder {
 struct ReadyQuery<'c> {
     source: Source<'c>,
     sql: SqlStr,
-    params: std::result::Result<Vec<Value<'static>>, String>,
+    params: std::result::Result<Parameters, String>,
     pending_vectors: Vec<PendingVector>,
     force_write: bool,
     bindings: Vec<Binding>,
@@ -386,7 +386,7 @@ impl<'c> Query<'c> {
         Self(QueryState::Ready(Box::new(ReadyQuery {
             source,
             sql: sql.into_sql_str(),
-            params: Ok(Vec::new()),
+            params: Ok(Parameters::default()),
             pending_vectors: Vec::new(),
             force_write: false,
             bindings: Vec::new(),
@@ -404,6 +404,22 @@ impl<'c> Query<'c> {
         self.push_value(value.into(), type_name, None)
     }
 
+    /// Bind a named SurrealQL parameter. Pass `"author"` for `$author` and bind each name once.
+    /// Use either named or positional bindings in a query.
+    #[cfg(feature = "database-surrealdb")]
+    pub fn bind_named<'a, T: Into<Value<'a>>>(mut self, name: &str, value: T) -> Self {
+        if let QueryState::Ready(ready) = &mut self.0
+            && let Ok(params) = &mut ready.params
+        {
+            if ready.source.entry().driver.is_surrealdb() {
+                params.names.push(name.to_owned());
+            } else {
+                ready.params = Err("named parameters require a SurrealDB connection".into());
+            }
+        }
+        self.bind(value)
+    }
+
     /// Bind `value` to the next placeholder, and show its `Debug` output to query listeners and in
     /// errors. Never use this for passwords, tokens, or other secrets.
     pub fn bind_visible<'a, T: Into<Value<'a>> + fmt::Debug>(self, value: T) -> Self {
@@ -419,7 +435,7 @@ impl<'c> Query<'c> {
                 value: shown,
             });
             if let Ok(params) = &mut ready.params {
-                params.push(value.into_owned());
+                params.values.push(value.into_owned());
             }
         }
         self
@@ -427,19 +443,8 @@ impl<'c> Query<'c> {
 
     #[doc(hidden)]
     pub fn __bind_template<'a, T: Into<Value<'a>>>(self, sql: &mut String, value: T) -> Self {
-        use std::fmt::Write as _;
-
         if let QueryState::Ready(ready) = &self.0 {
-            match ready.source.entry().driver {
-                #[cfg(feature = "database-surrealdb")]
-                Driver::SurrealDb => {
-                    write!(sql, "$_p{}", ready.bindings.len() + 1).expect("writing to a String cannot fail");
-                }
-                Driver::Postgres => {
-                    write!(sql, "${}", ready.bindings.len() + 1).expect("writing to a String cannot fail");
-                }
-                Driver::MySql | Driver::MariaDb | Driver::Sqlite => sql.push('?'),
-            }
+            ready.source.entry().driver.placeholder(sql, ready.bindings.len() + 1);
         }
         self.bind(value)
     }
@@ -761,7 +766,8 @@ impl<'c> Query<'c> {
     /// Run an insert on the writer and return the integer ID of the row it created.
     ///
     /// On PostgreSQL and SQLite, add `RETURNING id` with exactly one integer column. On MySQL and
-    /// MariaDB, leave it off, and the ID comes from the auto-increment column.
+    /// MariaDB, leave it off, and the ID comes from the auto-increment column. On SurrealDB,
+    /// add `RETURN VALUE id` for a record with an integer key.
     ///
     /// # Errors
     ///
@@ -974,7 +980,7 @@ impl<'c> Query<'c> {
                         let rows = cursor
                             .run(&info, async |connection| {
                                 connection
-                                    .query_all(fetch_sql, &[], precision, false, true)
+                                    .query_all(fetch_sql, &Parameters::default(), precision, false, true)
                                     .await
                                     .map(|rows| rows.into_iter().map(Row).collect::<Vec<_>>())
                             })
@@ -1027,8 +1033,7 @@ impl<'c> Query<'c> {
                     match rows.try_next().await {
                         Ok(row) => {
                             if !observed {
-                                // SurrealDB cannot verify an interrupted stream. Leave
-                                // the statement running until its final outcome arrives.
+                                // SurrealDB can't verify a stream interrupted before its final result...
                                 if !entry.driver.is_surrealdb() && let Some(state) = state.as_deref_mut() {
                                     // Dropping the stream can hide a later error or interrupt a write...
                                     *state = State::NeedsVerification;
@@ -1096,7 +1101,7 @@ impl<'c> Query<'c> {
     }
 }
 
-fn start(ready: &mut ReadyQuery<'_>, read: bool) -> Result<(QueryInfo, Arc<Entry>, Vec<Value<'static>>)> {
+fn start(ready: &mut ReadyQuery<'_>, read: bool) -> Result<(QueryInfo, Arc<Entry>, Parameters)> {
     let entry = ready.source.entry();
     let mut info = QueryInfo {
         connection: entry.name.clone(),
@@ -1111,7 +1116,7 @@ fn start(ready: &mut ReadyQuery<'_>, read: bool) -> Result<(QueryInfo, Arc<Entry
     ready.source.resolve(&info.sql).map_err(|error| info.locate(error))?;
     info.joined_transaction = ready.source.joined();
     entry.before_query(&info)?;
-    let params = std::mem::replace(&mut ready.params, Ok(Vec::new()))
+    let params = std::mem::replace(&mut ready.params, Ok(Parameters::default()))
         .map_err(|error| info.error(DatabaseError::Encode(error)))?;
     validate_params(entry.driver, &params).map_err(|error| info.error(error))?;
 
@@ -1127,9 +1132,9 @@ fn validate_params(driver: Driver, params: &[Value<'static>]) -> std::result::Re
                 }
             }
             #[cfg(feature = "database-surrealdb")]
-            Value::RecordId(_) if !driver.is_surrealdb() => {
+            Value::RecordId(_) | Value::RecordIds(_) | Value::Surreal(_) if !driver.is_surrealdb() => {
                 return Err(DatabaseError::Encode(
-                    "record IDs require a SurrealDB connection".into(),
+                    "native SurrealDB bindings require a SurrealDB connection".into(),
                 ));
             }
             Value::UnsignedInteger(Some(v))
@@ -1214,7 +1219,7 @@ async fn resolve_pending_vectors(ready: &mut ReadyQuery<'_>) -> Result<()> {
 
     if let Ok(params) = &mut ready.params {
         for (item, formatted) in pending.into_iter().zip(resolved) {
-            if let (Some(slot), Some(text)) = (params.get_mut(item.index), formatted) {
+            if let (Some(slot), Some(text)) = (params.values.get_mut(item.index), formatted) {
                 *slot = text;
             }
         }
@@ -1260,7 +1265,7 @@ async fn run_query(mut ready: ReadyQuery<'_>, op: QueryOp) -> Result<QueryOutput
     drop(session);
 
     let result = match (result, pooled) {
-        // Raw SurrealQL may write even through a read-shaped API. A lost response is ambiguous.
+        // A SurrealQL query may have written before the connection was lost...
         (Err(error), Some(connection)) if super::is_lost_connection(&error) && !connection.driver().is_surrealdb() => {
             connection.disconnect();
             let (mut session, _) = Source::Connection(connection)
@@ -1342,7 +1347,7 @@ static CURSORS: AtomicU64 = AtomicU64::new(1);
 async fn declare(
     locked: &mut Locked,
     sql: &str,
-    params: &[Value<'static>],
+    params: &Parameters,
     precision: u8,
     info: &QueryInfo,
 ) -> Result<Option<String>> {
@@ -1354,7 +1359,7 @@ async fn declare(
             for old in unclosed {
                 let exists = format!("SELECT 1 FROM pg_cursors WHERE name = '{old}'");
                 if connection
-                    .query_one(&exists, &[], precision, false, true)
+                    .query_one(&exists, &Parameters::default(), precision, false, true)
                     .await?
                     .is_some()
                 {

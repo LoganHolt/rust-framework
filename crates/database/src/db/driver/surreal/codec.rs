@@ -1,9 +1,8 @@
 //! Keep native SurrealDB values all the way to the row decoder. JSON is opt-in.
 
-use std::borrow::Cow;
-
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time};
+use serde_json::Value as Json;
 use surrealdb::types::{self, Datetime, Number, RecordIdKey, SurrealValue, Value as Native};
 use uuid::Uuid;
 
@@ -16,61 +15,7 @@ fn encode_error(_: impl std::fmt::Display) -> DatabaseError {
     DatabaseError::Encode("value cannot be encoded as the requested SurrealDB type".into())
 }
 
-pub(super) fn parameters<'a>(
-    sql: &'a str,
-    params: &[Value<'_>],
-    precision: u8,
-    remote: bool,
-) -> Result<(Cow<'a, str>, types::Object), DatabaseError> {
-    let mut vars = types::Object::with_capacity(params.len());
-    let mut casts = Vec::new();
-    for (index, value) in params.iter().enumerate() {
-        let mut native = encode(value, precision)?;
-        if remote && let Some(kind) = wire_type(&mut native, value) {
-            casts.resize(index + 1, None);
-            casts[index] = Some(kind);
-        }
-        vars.insert(format!("_p{}", index + 1), native);
-    }
-    let sql = if casts.is_empty() {
-        Cow::Borrowed(sql)
-    } else {
-        Cow::Owned(crate::db::surrealql::cast_parameters(sql, &casts)?)
-    };
-    Ok((sql, vars))
-}
-
-// The 4.1 SDK accepts cbor.2 replies but writes ordinary CBOR requests on
-// both transports. Restore sized numbers, civil times and high precision
-// decimals on the server. The values themselves always travel separately.
-fn wire_type(native: &mut Native, value: &Value<'_>) -> Option<&'static str> {
-    Some(match native {
-        Native::Number(Number::I16(_)) => "i16",
-        Native::Number(Number::I32(_)) => "i32",
-        Native::Number(Number::U64(_)) => "u64",
-        Native::Number(Number::F32(_)) => "f32",
-        Native::Number(Number::BigDecimal(v)) => {
-            *native = Native::String(v.to_string());
-            "bigdecimal"
-        }
-        Native::Date(v) => {
-            *native = Native::String(v.to_string());
-            "date"
-        }
-        Native::Time(v) => {
-            *native = Native::String(v.to_string());
-            "time"
-        }
-        Native::Timestamp(v) => {
-            *native = Native::String(v.to_string());
-            "timestamp"
-        }
-        Native::Array(_) if matches!(value, Value::Vector(_)) => "array<f32>",
-        _ => return None,
-    })
-}
-
-fn encode(value: &Value<'_>, precision: u8) -> Result<Native, DatabaseError> {
+pub(super) fn encode(value: &Value<'_>, precision: u8) -> Result<Native, DatabaseError> {
     Ok(match value {
         Value::Boolean(Some(v)) => Native::Bool(*v),
         Value::SmallInteger(Some(v)) => Native::Number(Number::I16(*v)),
@@ -84,7 +29,9 @@ fn encode(value: &Value<'_>, precision: u8) -> Result<Native, DatabaseError> {
         Value::Uuid(Some(v)) => Native::Uuid((*v).into()),
         Value::Ulid(Some(v)) => Native::String(v.to_string()),
         Value::RecordId(Some(v)) => Native::RecordId(v.native()),
-        Value::Json(Some(_)) => value.to_json_value().map_err(encode_error)?.into_value(),
+        Value::Surreal(Some(value)) => value.value().clone(),
+        Value::RecordIds(Some(ids)) => Native::Array(ids.iter().map(|id| Native::RecordId(id.native())).collect()),
+        Value::Json(Some(_)) => encode_json(value.to_json_value().map_err(encode_error)?),
         Value::Decimal(Some(v)) => {
             let s = v.to_string();
             Native::Number(match types::Decimal::from_str_exact(&s) {
@@ -125,14 +72,36 @@ fn encode(value: &Value<'_>, precision: u8) -> Result<Native, DatabaseError> {
     })
 }
 
+// The SDK encodes unsigned JSON integers above i64::MAX as decimals,
+// which it reads back as strings. Keep them as unsigned integers.
+fn encode_json(value: Json) -> Native {
+    match value {
+        Json::Array(items) => Native::Array(items.into_iter().map(encode_json).collect()),
+        Json::Object(fields) => Native::Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key, encode_json(value)))
+                .collect(),
+        ),
+        Json::Number(ref number) if !number.is_i64() => match number.as_u64() {
+            Some(n) => Native::Number(Number::U64(n)),
+            None => value.into_value(),
+        },
+        _ => value.into_value(),
+    }
+}
+
 /// An owned projection. SurrealDB stores field names in key order. Recover the caller's
 /// explicit order before positional reads, then append any wildcard fields in key order.
 #[derive(Debug)]
-pub(crate) struct SurrealRow(Vec<(String, Native)>);
+pub(crate) struct SurrealRow {
+    fields: Vec<(String, Native)>,
+    scalar: bool,
+}
 
 impl SurrealRow {
     pub(super) fn wrap(value: Native, projection: &[String], scalar: bool) -> DriverRow {
-        let fields = match value {
+        let (fields, scalar) = match value {
             Native::Object(mut object) if !scalar => {
                 let mut fields = Vec::with_capacity(object.len());
                 for name in projection {
@@ -141,23 +110,26 @@ impl SurrealRow {
                     }
                 }
                 fields.extend(object);
-                fields
+                (fields, false)
             }
-            value => vec![(projection.first().cloned().unwrap_or_else(|| "value".into()), value)],
+            value => {
+                let name = projection.first().cloned().unwrap_or_else(|| "value".into());
+                (vec![(name, value)], true)
+            }
         };
-        DriverRow::SurrealDb(Self(fields))
+        DriverRow::SurrealDb(Self { fields, scalar })
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.0.len()
+        self.fields.len()
     }
 
     pub(crate) fn column_names(&self) -> Vec<&str> {
-        self.0.iter().map(|(name, _)| name.as_str()).collect()
+        self.fields.iter().map(|(name, _)| name.as_str()).collect()
     }
 
     pub(crate) fn column_index(&self, name: &str) -> Result<usize, DatabaseError> {
-        self.0
+        self.fields
             .iter()
             .position(|(key, _)| key == name)
             .ok_or_else(|| DatabaseError::ColumnNotFound(name.to_owned()))
@@ -171,20 +143,38 @@ impl SurrealRow {
 
     pub(crate) fn is_null(&self, index: usize) -> Result<bool, DatabaseError> {
         Ok(matches!(
-            self.0[self.check_position(index)?].1,
+            self.fields[self.check_position(index)?].1,
             Native::None | Native::Null
         ))
     }
 
     fn get(&self, index: usize) -> &Native {
-        &self.0[index].1
+        &self.fields[index].1
+    }
+
+    pub(crate) fn decode_native<T: SurrealValue>(&self) -> crate::Result<T> {
+        let value = if self.scalar {
+            self.get(0).clone()
+        } else {
+            Native::Object(self.fields.iter().cloned().collect())
+        };
+        T::from_value(value).map_err(|_| {
+            fail(format!(
+                "could not decode the SurrealDB row as `{}`",
+                std::any::type_name::<T>()
+            ))
+        })
     }
 
     pub(crate) fn decode_record_id(&self, index: usize) -> crate::Result<RecordId> {
-        match self.get(index) {
-            Native::RecordId(id) => RecordId::from_native(id),
-            _ => Err(fail("expected a record ID")),
-        }
+        record_id(self.get(index))
+    }
+
+    pub(crate) fn decode_record_ids(&self, index: usize) -> crate::Result<Vec<RecordId>> {
+        let Native::Array(items) = self.get(index) else {
+            return Err(fail("expected a list of record IDs"));
+        };
+        items.iter().map(record_id).collect()
     }
 
     pub(crate) fn decode_string(&self, index: usize) -> crate::Result<String> {
@@ -340,6 +330,13 @@ fn number(value: &Native) -> crate::Result<f64> {
         return Ok(f);
     }
     Err(fail("expected a number"))
+}
+
+fn record_id(value: &Native) -> crate::Result<RecordId> {
+    match value {
+        Native::RecordId(id) => RecordId::from_native(id),
+        _ => Err(fail("expected a record ID")),
+    }
 }
 
 fn as_f32(value: &Native) -> crate::Result<f32> {

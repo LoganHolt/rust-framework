@@ -142,7 +142,7 @@ impl Unique {
     #[must_use]
     pub fn ignore<'a>(mut self, id: impl Into<db::Value<'a>>) -> Self {
         let id = id.into().into_owned();
-        self.ignore = (!is_null(&id)).then_some(Ignore::Id(id));
+        self.ignore = (!id.is_null()).then_some(Ignore::Id(id));
         self
     }
 
@@ -427,7 +427,7 @@ fn text(driver: Driver, column: &str) -> Expr {
 /// `i64::MAX` on PostgreSQL, isn't in any column, so the lookup skips the query instead of failing,
 /// and an ignored ID it can't bind skips no row.
 fn holds(driver: Driver, column: &str, value: &db::Value<'_>) -> bool {
-    // The native key is signed even when a non-key field stores u64.
+    // SurrealDB stores unsigned integers in fields, but integer record keys are signed...
     if driver.is_surrealdb()
         && column == "id"
         && let db::Value::UnsignedInteger(Some(key)) = value
@@ -439,34 +439,6 @@ fn holds(driver: Driver, column: &str, value: &db::Value<'_>) -> bool {
         (db::Value::Text(Some(text)), Driver::Postgres) => !text.contains('\0'),
         _ => true,
     }
-}
-
-fn is_null(value: &db::Value<'_>) -> bool {
-    #[cfg(feature = "database-surrealdb")]
-    if matches!(value, db::Value::RecordId(None)) {
-        return true;
-    }
-    matches!(
-        value,
-        db::Value::Boolean(None)
-            | db::Value::SmallInteger(None)
-            | db::Value::Integer(None)
-            | db::Value::BigInteger(None)
-            | db::Value::UnsignedInteger(None)
-            | db::Value::Real(None)
-            | db::Value::Double(None)
-            | db::Value::Text(None)
-            | db::Value::Binary(None)
-            | db::Value::Date(None)
-            | db::Value::Time(None)
-            | db::Value::DateTime(None)
-            | db::Value::Timestamp(None)
-            | db::Value::Decimal(None)
-            | db::Value::Json(None)
-            | db::Value::Uuid(None)
-            | db::Value::Ulid(None)
-            | db::Value::Vector(None)
-    )
 }
 
 fn id_text(id: &Value) -> crate::Result<String> {

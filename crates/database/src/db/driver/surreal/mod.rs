@@ -5,6 +5,7 @@ mod codec;
 mod error;
 pub(crate) mod live;
 mod options;
+mod wire;
 
 use std::borrow::Cow;
 
@@ -18,7 +19,7 @@ use surrealdb::types::Value as Native;
 use tokio::time::{Instant, timeout_at};
 
 use crate::config::database::{SslMode, SurrealAuthLevel as Auth, SurrealProtocol as Protocol};
-use crate::db::Value;
+use crate::db::driver::Parameters;
 use crate::db::surrealql::{Statement, statements};
 use crate::db::transaction::Lifecycle;
 
@@ -163,8 +164,7 @@ impl SurrealConn {
     }
 
     pub(crate) async fn version(&self) -> Result<String> {
-        // This RPC reads server metadata only. All SurrealQL goes through
-        // the transaction itself, never its underlying client.
+        // The version RPC reads server metadata without executing a query on the transaction.
         let client = match &self.session {
             Session::InTransaction(tx) => tx.client(),
             _ => self.idle()?,
@@ -214,7 +214,7 @@ impl SurrealConn {
     fn prepare<'a>(
         &'a self,
         sql: &'a str,
-        params: &[Value<'static>],
+        params: &Parameters,
         precision: u8,
     ) -> Result<(Query<'a, Any>, Vec<Statement>)> {
         let shapes = statements(sql)?;
@@ -247,7 +247,7 @@ impl SurrealConn {
         if batch {
             return Err(protocol("complete a raw SurrealDB transaction in one request"));
         }
-        let (sql, vars) = codec::parameters(sql, params, precision, !self.protocol.embedded())?;
+        let (sql, vars) = wire::parameters(sql, params, precision, !self.protocol.embedded())?;
         let query = match &self.session {
             Session::Idle(client) => client.query(sql),
             Session::InTransaction(tx) => tx.query(sql),
@@ -256,7 +256,7 @@ impl SurrealConn {
         Ok((query.bind(vars), shapes))
     }
 
-    async fn run(&self, sql: &str, params: &[Value<'static>], precision: u8) -> Result<Vec<(Native, Statement)>> {
+    async fn run(&self, sql: &str, params: &Parameters, precision: u8) -> Result<Vec<(Native, Statement)>> {
         let (query, shapes) = self.prepare(sql, params, precision)?;
         let mut response = query.await?;
         let count = check(&mut response)?;
@@ -271,7 +271,7 @@ impl SurrealConn {
     pub(super) async fn result_sets(
         &self,
         sql: &str,
-        params: &[Value<'static>],
+        params: &Parameters,
         precision: u8,
     ) -> Result<Vec<DriverResultSet>> {
         Ok(self
@@ -292,7 +292,7 @@ impl SurrealConn {
             .collect())
     }
 
-    pub(super) async fn rows(&self, sql: &str, params: &[Value<'static>], precision: u8) -> Result<Vec<DriverRow>> {
+    pub(super) async fn rows(&self, sql: &str, params: &Parameters, precision: u8) -> Result<Vec<DriverRow>> {
         Ok(self
             .run(sql, params, precision)
             .await?
@@ -304,7 +304,7 @@ impl SurrealConn {
     pub(super) async fn returning(
         &self,
         sql: &str,
-        params: &[Value<'static>],
+        params: &Parameters,
         precision: u8,
         limit: usize,
     ) -> Result<(Vec<DriverRow>, bool)> {
@@ -314,7 +314,7 @@ impl SurrealConn {
         Ok((rows, modified))
     }
 
-    pub(super) async fn execute(&self, sql: &str, params: &[Value<'static>], precision: u8) -> Result<DriverResult> {
+    pub(super) async fn execute(&self, sql: &str, params: &Parameters, precision: u8) -> Result<DriverResult> {
         let slots = self.run(sql, params, precision).await?;
         let rows_affected = slots
             .into_iter()
@@ -342,7 +342,11 @@ impl SurrealConn {
                 .table
                 .ok_or_else(|| protocol("cannot infer a SurrealDB wildcard projection"))?;
             let sql = "INFO FOR TABLE $_p1 STRUCTURE";
-            let Some((Native::Object(info), _)) = self.run(sql, &[table.into()], 9).await?.pop() else {
+            let params = Parameters {
+                values: vec![table.into()],
+                ..Default::default()
+            };
+            let Some((Native::Object(info), _)) = self.run(sql, &params, 9).await?.pop() else {
                 return Err(protocol("SurrealDB returned no table metadata"));
             };
             shape.names.push("id".into());
@@ -363,11 +367,12 @@ impl SurrealConn {
     pub(super) fn query_stream<'a>(
         &'a self,
         sql: &'a str,
-        params: &[Value<'static>],
+        params: &Parameters,
         precision: u8,
     ) -> Result<BoxStream<'a, Result<DriverRow>>> {
         let (query, shapes) = self.prepare(sql, params, precision)?;
-        let last = shapes.len().saturating_sub(1);
+        let count = shapes.len();
+        let last = count.saturating_sub(1);
         let shape = shapes.into_iter().last().unwrap_or_default();
         // The SDK flattens arrays in ONLY projections and omits NONE
         // values in some streams. Fetch these scalar results intact.
@@ -391,19 +396,19 @@ impl SurrealConn {
                             yield SurrealRow::wrap(value, &shape.names, shape.scalar);
                         }
                     }
-                    StreamItem::StatementEnd { result, .. } => {
+                    StreamItem::StatementEnd { statement, result, .. } => {
                         if let Err(error) = result {
                             if !error::secondary(&error) {
-                                Err(DatabaseError::from(error))?;
+                                Err(error::statement(error, statement, count))?;
                             } else if cancelled.is_none() {
-                                cancelled = Some(error);
+                                cancelled = Some(error::statement(error, statement, count));
                             }
                         }
                     }
                 }
             }
             if let Some(error) = cancelled {
-                Err(DatabaseError::from(error))?;
+                Err(error)?;
             }
         }))
     }

@@ -119,8 +119,8 @@ impl IntoVector for &String {
 }
 
 /// Turn an embedding (or a text string when the `ai` feature is enabled) into a vector value that
-/// you may store in a vector column. Vector values work on PostgreSQL with the pgvector extension
-/// and on MariaDB 11.7 or later.
+/// you may store in a vector column. Vector values work on PostgreSQL with the pgvector extension,
+/// MariaDB 11.7 or later, and SurrealDB.
 ///
 /// ```
 /// use laravel::db::{self, values};
@@ -202,9 +202,9 @@ pub fn random() -> Expr {
 
 /// Search `columns` for `terms` with a full-text search, as a condition for `filter`.
 ///
-/// The columns need a full-text index. PostgreSQL, MySQL, and MariaDB run the search, each with
-/// its own index and matching rules, and a query with a search fails on SQLite. Without the index,
-/// PostgreSQL reads every row and MySQL fails with error 1191.
+/// The columns need a full-text index. PostgreSQL, MySQL, MariaDB, and SurrealDB each have their
+/// own matching rules. A search fails on SQLite. Without an index, PostgreSQL reads every row and
+/// MySQL fails with error 1191. On SurrealDB, index each column separately.
 ///
 /// Filtering by a search doesn't order the rows. To put the most relevant rows first, also pass
 /// the search to `order_by`.
@@ -236,8 +236,8 @@ pub struct Search {
     pub(crate) mode: SearchMode,
 }
 
-/// How a database reads search terms. The default runs on PostgreSQL and MySQL. The others run on
-/// one of them, and a query with one fails on the other.
+/// How a database reads search terms. PostgreSQL, MySQL, MariaDB, and SurrealDB support the
+/// default. Each of the other modes needs a particular driver.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SearchMode {
     Natural,
@@ -563,7 +563,7 @@ impl Requalify<'_> {
         match &mut source.0 {
             SourceKind::Subquery { query, .. } => self.select(Arc::make_mut(query)),
             SourceKind::Union { queries, .. } => queries.iter_mut().for_each(|query| self.select(Arc::make_mut(query))),
-            SourceKind::Table { .. } | SourceKind::Raw(_) => {}
+            SourceKind::Table { .. } | SourceKind::Edge { .. } | SourceKind::Raw(_) => {}
         }
     }
 
@@ -1096,8 +1096,8 @@ impl Expr {
     ///
     /// The distance is 0 when the vectors point in the same direction, 1 when they're
     /// perpendicular, and up to 2 when they point in opposite directions. It works on PostgreSQL
-    /// with the pgvector extension and on MariaDB 11.7 or later. A NULL vector has no distance, and
-    /// ordering by the distance puts those rows last in both directions.
+    /// with the pgvector extension, MariaDB 11.7 or later, and SurrealDB. Rows without a vector
+    /// have no distance, and ordering by the distance puts them last in both directions.
     ///
     /// You may filter, order, and select with the distance as with any other expression:
     ///
@@ -1397,7 +1397,7 @@ impl<'a> Equality<'a> {
 /// What escapes `%` and `_` in a `like` pattern.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Escape {
-    /// The driver's default: `\\` on MySQL and PostgreSQL, and nothing on SQLite.
+    /// The driver's default: `\\` on MySQL, PostgreSQL, and SurrealDB, and nothing on SQLite.
     Driver,
     /// `\\` on every driver.
     Backslash,
@@ -2123,6 +2123,7 @@ impl Source {
         match &self.0 {
             SourceKind::Table { alias: Some(alias), .. } | SourceKind::Subquery { alias, .. } => Some(alias.clone()),
             SourceKind::Table { name, .. } => Some(name.to_string()),
+            SourceKind::Edge { table, .. } => Some((*table).to_owned()),
             SourceKind::Union { queries, .. } => Some(union_alias(queries).to_owned()),
             SourceKind::Raw(_) => None,
         }
@@ -2131,6 +2132,12 @@ impl Source {
 
 #[derive(Clone, Debug)]
 pub(crate) enum SourceKind {
+    /// A many-to-many relation whose join rows are directed edges between two tables.
+    Edge {
+        table: &'static str,
+        from: &'static str,
+        to: &'static str,
+    },
     Table {
         name: TableName,
         alias: Option<String>,
@@ -2154,6 +2161,7 @@ pub(crate) fn union_alias(queries: &[Arc<Select>]) -> &str {
     match queries.first().map(|query| &query.from.0) {
         Some(SourceKind::Table { alias: Some(alias), .. } | SourceKind::Subquery { alias, .. }) => alias,
         Some(SourceKind::Table { name, alias: None }) => &name.name,
+        Some(SourceKind::Edge { table, .. }) => table,
         Some(SourceKind::Union { queries, .. }) => union_alias(queries),
         Some(SourceKind::Raw(_)) | None => "union",
     }

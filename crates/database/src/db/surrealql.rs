@@ -1,6 +1,8 @@
 //! Lex only enough SurrealQL to recover top-level projection order and diagnostic
 //! metadata. The SDK and the database remain responsible for parsing statements.
 
+use std::collections::{HashMap, HashSet};
+
 use super::DatabaseError;
 
 #[derive(Default)]
@@ -186,31 +188,44 @@ pub(super) fn statements(sql: &str) -> Result<Vec<Statement>, DatabaseError> {
     Ok(result)
 }
 
-/// Only cast generated parameter tokens. Leave comments, quoted identifiers
-/// and strings intact, including strings containing another parameter's name.
-pub(super) fn cast_parameters(sql: &str, casts: &[Option<&'static str>]) -> Result<String, DatabaseError> {
+pub(super) fn protected(name: &str) -> bool {
+    matches!(name, "access" | "auth" | "session" | "token")
+}
+
+pub(super) fn validate_names(sql: &str, names: &[String]) -> Result<(), DatabaseError> {
+    let parameters: HashSet<_> = tokens(sql)
+        .ok_or_else(|| DatabaseError::Protocol("unterminated SurrealQL literal or comment".into()))?
+        .into_iter()
+        .filter_map(|token| token.strip_prefix('$'))
+        .collect();
+    for name in names {
+        if name.is_empty()
+            || name.starts_with(|c: char| c.is_ascii_digit())
+            || protected(name)
+            || name.strip_prefix("_p").is_some_and(|n| n.parse::<usize>().is_ok())
+            || !parameters.contains(name.as_str())
+        {
+            return Err(DatabaseError::Encode(
+                "invalid, reserved or unused SurrealQL parameter".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Only cast bound parameters. Leave comments, quoted identifiers and strings intact.
+pub(super) fn cast_parameters(sql: &str, casts: &HashMap<String, String>) -> Result<String, DatabaseError> {
     let mut output = String::with_capacity(sql.len());
     let mut cursor = 0;
     for token in
         tokens(sql).ok_or_else(|| DatabaseError::Protocol("unterminated SurrealQL literal or comment".into()))?
     {
-        let Some(index) = token
-            .strip_prefix("$_p")
-            .and_then(|s| s.parse::<usize>().ok())
-            .and_then(|n| n.checked_sub(1))
-        else {
-            continue;
-        };
-        let Some(Some(kind)) = casts.get(index) else {
+        let Some(expression) = token.strip_prefix('$').and_then(|name| casts.get(name)) else {
             continue;
         };
         let start = token.as_ptr().addr() - sql.as_ptr().addr();
         output.push_str(&sql[cursor..start]);
-        output.push_str("(<");
-        output.push_str(kind);
-        output.push('>');
-        output.push_str(token);
-        output.push(')');
+        output.push_str(expression);
         cursor = start + token.len();
     }
     output.push_str(&sql[cursor..]);

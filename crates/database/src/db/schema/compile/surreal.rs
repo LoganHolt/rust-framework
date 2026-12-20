@@ -1,8 +1,11 @@
-//! Plan the entire change before executing any SurrealQL. Unsupported modifiers
-//! must fail while planning, including modifiers on the last field or index.
+//! Compile a schema change into SurrealQL. Check every column and index before running the
+//! first statement.
 
 use super::*;
 use crate::db::identifier::push_quoted;
+use crate::db::schema::ReferenceAction;
+use crate::db::schema::surreal::{Definition, IndexBuild};
+use crate::db::surrealql::{statements, tokens};
 use crate::error::fail;
 
 const DRIVER: Driver = Driver::SurrealDb;
@@ -36,12 +39,98 @@ fn expression(expr: &Expr) -> Result<String> {
     }
 }
 
+fn permissions(clause: &str) -> Result<&str> {
+    let Some(parts) = tokens(clause) else {
+        return Err(fail("invalid SurrealDB permissions"));
+    };
+    match parts.first().map(|part| part.to_ascii_uppercase()).as_deref() {
+        Some("NONE" | "FULL") if parts.len() == 1 => Ok(clause),
+        Some("FOR" | "WHERE") if parts.len() > 1 => Ok(clause),
+        _ => Err(fail("provide explicit SurrealDB permissions")),
+    }
+}
+
+fn definition(change: &Definition) -> Result<Vec<Step>> {
+    let mut steps = Vec::new();
+    let sql = match change {
+        Definition::Analyzer { name, rules } => {
+            format!("DEFINE ANALYZER {} {rules}", ident(name))
+        }
+        Definition::Function {
+            name,
+            arguments,
+            body,
+            permissions: access,
+        } => {
+            if name.starts_with("fn::") || name.split("::").any(str::is_empty) {
+                return Err(fail("provide a SurrealDB function name without the fn:: prefix"));
+            }
+            let name = name.split("::").map(ident).collect::<Vec<_>>().join("::");
+            format!(
+                "DEFINE FUNCTION fn::{name}({arguments}) {{\n{body}\n}} SECURITY INVOKER PERMISSIONS {}",
+                permissions(access)?
+            )
+        }
+        Definition::Event {
+            table,
+            name,
+            condition,
+            body,
+        } => {
+            let source = table_name(&TableName::parse(table))?;
+            steps.push(require_table(table)?);
+            format!(
+                "DEFINE EVENT {} ON TABLE {source} WHEN ({condition}) THEN {{\n{body}\n}}",
+                ident(name)
+            )
+        }
+        Definition::View {
+            name,
+            query,
+            permissions: access,
+        } => {
+            let name = table_name(&TableName::parse(name))?;
+            if !matches!(statements(query).as_deref(), Ok([statement]) if statement.operation == "SELECT") {
+                return Err(fail("a SurrealDB materialized view requires one SELECT"));
+            }
+            format!("DEFINE TABLE {name} AS {query}\nPERMISSIONS {}", permissions(access)?)
+        }
+        Definition::Rebuild { table, name, online } => {
+            let source = table_name(&TableName::parse(table))?;
+            let mut sql = format!("REBUILD INDEX {} ON TABLE {source}", ident(name));
+            if *online {
+                sql.push_str(" CONCURRENTLY");
+                let build = IndexBuild {
+                    table: table.clone(),
+                    name: name.clone(),
+                    expected: None,
+                };
+                return Ok(vec![Step::SurrealIndex { sql, build }]);
+            }
+            sql
+        }
+    };
+    if !matches!(statements(&sql).as_deref(), Ok([_])) {
+        return Err(fail("a SurrealDB schema change must contain one definition"));
+    }
+    steps.push(Step::Sql(sql));
+    Ok(steps)
+}
+
+fn require_table(name: &str) -> Result<Step> {
+    Ok(Step::Sql(format!(
+        "IF (INFO FOR DB).tables[{}] IS NONE {{ THROW 'Cannot alter a missing table' }}",
+        text(name)?
+    )))
+}
+
 pub(super) fn plan(operation: &Operation) -> Result<Vec<Step>> {
     let mut steps = Vec::new();
     let blueprint = match operation {
+        Operation::Surreal(change) => return definition(change),
         Operation::Create(b) => {
             let table = table_name(&b.table)?;
-            let kind = if let Some((from, to)) = &b.options.relation {
+            let kind = if let Some((from, to)) = b.options.relation.as_deref() {
                 if b.columns.iter().any(|c| matches!(c.name.as_str(), "in" | "out")) {
                     return Err(fail(
                         "SurrealDB defines the in and out fields of a relation automatically",
@@ -63,11 +152,8 @@ pub(super) fn plan(operation: &Operation) -> Result<Vec<Step>> {
             if b.options.relation.is_some() {
                 return Err(fail("define the SurrealDB relation when creating the table"));
             }
-            // DEFINE FIELD would otherwise create a schemaless table on a typo.
-            steps.push(Step::Sql(format!(
-                "IF (INFO FOR DB).tables[{}] IS NONE {{ THROW 'Cannot alter a missing table' }}",
-                text(&b.table.name)?
-            )));
+            // `DEFINE FIELD` would create a schemaless table if the table name were misspelled...
+            steps.push(require_table(&b.table.name)?);
             b
         }
         Operation::Drop { table, if_exists } => {
@@ -75,8 +161,7 @@ pub(super) fn plan(operation: &Operation) -> Result<Vec<Step>> {
             let name = table_name(table)?;
             let sequence = format!("{}_id_seq", table.name);
             let arg = text(&sequence)?;
-            // SurrealDB sequences outlive their tables. Clean up only the
-            // conventionally named sequence used by this table's ID default.
+            // The sequence outlives its table, so drop it only if the ID still uses it...
             let plain = text(&format!("sequence::nextval({arg})"))?;
             let quoted = text(&format!("`sequence`::nextval({arg})"))?;
             return Ok(vec![
@@ -126,12 +211,7 @@ pub(super) fn plan(operation: &Operation) -> Result<Vec<Step>> {
                 steps.push(Step::Sql(format!("REMOVE INDEX {} ON TABLE {table}", ident(name))));
             }
             Command::DropColumns(drop) if !drop.instant && drop.lock.is_none() => {
-                for name in &drop.columns {
-                    if name == "id" {
-                        return Err(fail("cannot remove a SurrealDB record ID"));
-                    }
-                    steps.push(Step::Sql(format!("REMOVE FIELD {} ON TABLE {table}", ident(name))));
-                }
+                drop_columns(&mut steps, &blueprint.table.name, &table, &drop.columns)?;
             }
             Command::Foreign(_) => {
                 return Err(fail(
@@ -147,6 +227,34 @@ pub(super) fn plan(operation: &Operation) -> Result<Vec<Step>> {
         }
     }
     Ok(steps)
+}
+
+fn drop_columns(steps: &mut Vec<Step>, name: &str, table: &str, columns: &[String]) -> Result<()> {
+    if columns.iter().any(|column| column == "id") {
+        return Err(fail("cannot remove a SurrealDB record ID"));
+    }
+
+    // On a schemaless table or an older database, `REMOVE FIELD` leaves existing values readable...
+    let name = text(name)?;
+    steps.push(Step::Sql(format!(
+        "IF (INFO FOR DB).compatibility != 4 OR (INFO FOR DB STRUCTURE).tables[WHERE name = {name}][0].schemafull != true \
+         {{ THROW 'Dropping columns requires a SCHEMAFULL table at compatibility level 4' }}"
+    )));
+
+    // SurrealDB won't remove a field while an index still reads it...
+    let fields = columns
+        .iter()
+        .map(|column| text(column))
+        .collect::<Result<Vec<_>>>()?
+        .join(", ");
+    steps.push(Step::Sql(format!(
+        "FOR $index IN (INFO FOR TABLE {table} STRUCTURE).indexes[WHERE cols CONTAINSANY [{fields}]] \
+         {{ REMOVE INDEX $index.name ON TABLE {table} }}"
+    )));
+    for column in columns {
+        steps.push(Step::Sql(format!("REMOVE FIELD {} ON TABLE {table}", ident(column))));
+    }
+    Ok(())
 }
 
 fn field(steps: &mut Vec<Step>, table: &str, raw_table: &str, column: &ColumnDefinition) -> Result<()> {
@@ -221,7 +329,10 @@ fn field(steps: &mut Vec<Step>, table: &str, raw_table: &str, column: &ColumnDef
             "bytes".into()
         }
         Type::Geometry | Type::Geography => "geometry".into(),
-        Type::Record(target) => format!("record<{}>", table_name(target)?),
+        Type::Record {
+            table: Some(target), ..
+        } => format!("record<{}>", table_name(target)?),
+        Type::Record { table: None, .. } => "record".into(),
         Type::Vector(n) if *n > 0 => format!("array<f32, {n}>"),
         Type::Vector(_) => return Err(fail("a SurrealDB vector requires a positive dimension")),
     };
@@ -277,6 +388,24 @@ fn field(steps: &mut Vec<Step>, table: &str, raw_table: &str, column: &ColumnDef
         }
         let _ = write!(sql, "({assertion})");
     }
+    if let Type::Record {
+        on_delete: Some(action),
+        ..
+    } = &column.kind
+    {
+        sql.push_str(" REFERENCE ON DELETE ");
+        sql.push_str(match action {
+            ReferenceAction::Cascade => "CASCADE",
+            ReferenceAction::Reject => "REJECT",
+            ReferenceAction::Unset if column.nullable => "UNSET",
+            ReferenceAction::Unset => {
+                return Err(fail(format!(
+                    "`UNSET` needs a nullable record link, as on column `{}`",
+                    column.name
+                )));
+            }
+        });
+    }
     if let Some(comment) = &column.comment {
         let _ = write!(sql, " COMMENT {}", text(comment)?);
     }
@@ -287,7 +416,8 @@ fn field(steps: &mut Vec<Step>, table: &str, raw_table: &str, column: &ColumnDef
 fn index(steps: &mut Vec<Step>, table: &str, b: &Blueprint, index: &IndexDefinition) -> Result<()> {
     if (index.algorithm.is_some() && index.kind != IndexKind::Vector)
         || index.lock.is_some()
-        || index.language.is_some()
+        || ((index.language.is_some() || index.analyzer.is_some()) && index.kind != IndexKind::FullText)
+        || (index.language.is_some() && index.analyzer.is_some())
     {
         return Err(fail(
             "SurrealDB index options require an explicit native index definition",
@@ -308,14 +438,33 @@ fn index(steps: &mut Vec<Step>, table: &str, b: &Blueprint, index: &IndexDefinit
         .unwrap_or_else(|| index_name(&b.table.name, &index.columns, index.kind.suffix()));
     let columns = index.columns.iter().map(|s| ident(s)).collect::<Vec<_>>().join(", ");
     let mut sql = format!("DEFINE INDEX {} ON TABLE {table} FIELDS {columns}", ident(&name));
-    match index.kind {
-        IndexKind::Primary | IndexKind::Unique => sql.push_str(" UNIQUE"),
-        IndexKind::Index => {}
+    let kind = match index.kind {
+        IndexKind::Primary | IndexKind::Unique => {
+            sql.push_str(" UNIQUE");
+            "UNIQUE"
+        }
+        IndexKind::Index => "",
         IndexKind::FullText => {
-            steps.push(Step::Sql(
-                "DEFINE ANALYZER IF NOT EXISTS laravel_default TOKENIZERS class FILTERS lowercase".into(),
-            ));
-            sql.push_str(" FULLTEXT ANALYZER laravel_default BM25 HIGHLIGHTS");
+            let analyzer = if let Some(name) = &index.analyzer {
+                if name.is_empty() {
+                    return Err(fail("a SurrealDB analyzer needs a name"));
+                }
+                ident(name)
+            } else if let Some(language) = &index.language {
+                let stemmer = sql_name(language)?.to_ascii_lowercase();
+                let name = ident(&format!("laravel_snowball_{stemmer}"));
+                steps.push(Step::Sql(format!(
+                    "DEFINE ANALYZER IF NOT EXISTS {name} TOKENIZERS class FILTERS lowercase, snowball({stemmer})"
+                )));
+                name
+            } else {
+                steps.push(Step::Sql(
+                    "DEFINE ANALYZER IF NOT EXISTS laravel_default TOKENIZERS class FILTERS lowercase".into(),
+                ));
+                "laravel_default".to_owned()
+            };
+            let _ = write!(sql, " FULLTEXT ANALYZER {analyzer} BM25 HIGHLIGHTS");
+            "FULLTEXT"
         }
         IndexKind::Vector => {
             let Some(Type::Vector(dim)) = b.columns.iter().find(|c| c.name == index.columns[0]).map(|c| &c.kind) else {
@@ -330,16 +479,16 @@ fn index(steps: &mut Vec<Step>, table: &str, b: &Blueprint, index: &IndexDefinit
                 Some(_) => return Err(fail("SurrealDB vector indexes require HNSW or DiskANN")),
             };
             let _ = write!(sql, " {algorithm} DIMENSION {dim} DIST COSINE TYPE F32");
+            algorithm
         }
         IndexKind::Spatial => return Err(fail("use a native SurrealDB index for spatial fields")),
-    }
+    };
     if index.online {
         sql.push_str(" CONCURRENTLY");
-        let build = crate::db::schema::surreal::IndexBuild {
+        let build = IndexBuild {
             name,
             table: b.table.name.clone(),
-            columns: index.columns.clone(),
-            unique: matches!(index.kind, IndexKind::Primary | IndexKind::Unique),
+            expected: Some((index.columns.clone(), kind)),
         };
         steps.push(Step::SurrealIndex { sql, build });
     } else {

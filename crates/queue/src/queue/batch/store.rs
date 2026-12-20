@@ -4,7 +4,7 @@ use uuid::Uuid;
 use super::{Batch, BatchId, BatchInternals as _, BatchSpec, Created, Ended, Options, Reached};
 use crate::Result;
 use crate::clock::system_timestamp;
-use crate::db::{Builder, Connection, Values, col, values};
+use crate::db::{Builder, BuilderInternals as _, Connection, Values, col, values};
 use crate::queue::{JobId, QueueManager, database};
 
 /// How many jobs' rows one statement inserts or updates, within every database's limit on
@@ -271,12 +271,29 @@ impl Store {
             .collect()
     }
 
+    async fn delete_jobs(&self, ids: &[String]) -> Result<()> {
+        self.connection
+            .table(self.jobs_table.as_str())
+            .filter(col("batch_id").is_in(ids))
+            .delete()
+            .await?;
+
+        Ok(())
+    }
+
     pub(crate) async fn prune(&self, prune: Prune, before: Timestamp) -> Result<u64> {
         let selected = match prune {
             Prune::Finished => !col("finished_at").is_null() & col("finished_at").lt(before),
             Prune::Unfinished => col("finished_at").is_null() & col("created_at").lt(before),
             Prune::Cancelled => !col("cancelled_at").is_null() & col("created_at").lt(before),
         };
+        if self.connection.driver().is_surrealdb() {
+            return self
+                .batches()
+                .filter(selected)
+                .prune_with(|ids| async move { self.delete_jobs(&ids).await })
+                .await;
+        }
         let mut deleted = 0;
         loop {
             let ids: Vec<String> = self
@@ -294,11 +311,7 @@ impl Store {
             deleted += self
                 .connection
                 .transaction(async |_| {
-                    self.connection
-                        .table(self.jobs_table.as_str())
-                        .filter(col("batch_id").is_in(&ids))
-                        .delete()
-                        .await?;
+                    self.delete_jobs(&ids).await?;
                     self.batches().filter(col("id").is_in(&ids)).delete().await
                 })
                 .await?;

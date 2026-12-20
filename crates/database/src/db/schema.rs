@@ -42,7 +42,7 @@ use crate::error::ErrorInternals as _;
 
 pub use self::blueprint::{
     Blueprint, ColumnDefinition, DropColumns, ForeignColumns, ForeignKeyDefinition, IndexDefinition, IntoColumns,
-    IntoIndexName, Lock, ReferentialAction, Timestamps,
+    IntoIndexName, Lock, ReferenceAction, ReferentialAction, Timestamps,
 };
 pub use self::inspect::{Column, ForeignKey, Index, Table, TypeKind, UserType, View};
 
@@ -308,9 +308,17 @@ impl<'a> Schema<'a> {
 pub(crate) enum Operation {
     Create(Blueprint),
     Alter(Blueprint),
-    Drop { table: TableName, if_exists: bool },
-    Rename { from: TableName, to: TableName },
+    Drop {
+        table: TableName,
+        if_exists: bool,
+    },
+    Rename {
+        from: TableName,
+        to: TableName,
+    },
     VectorExtension,
+    #[cfg(feature = "database-surrealdb")]
+    Surreal(surreal::Definition),
 }
 
 /// A schema change that a [`Schema`] method returns.
@@ -408,7 +416,7 @@ impl<'a> IntoFuture for Change<'a> {
                 }
                 On::Transaction(tx) if tx.driver() == Driver::Sqlite => sqlite_steps(tx, location, steps).await,
                 mut on => {
-                    // An online index starts building only after the commit.
+                    // An online index starts building only after the commit...
                     #[cfg(feature = "database-surrealdb")]
                     if steps.iter().any(|step| matches!(step, Step::SurrealIndex { .. })) {
                         return Err(crate::error::fail(

@@ -193,9 +193,7 @@ fn parse_template(literal: &LitStr) -> syn::Result<Vec<Part>> {
         let mut consumed = ch.len_utf8();
         match &mut state {
             State::Sql => {
-                // A leading SurrealQL line comment is unambiguous. Infix
-                // `//` can be an SQL operator, so check captures there once
-                // the connection's grammar is known.
+                // Between expressions `//` can be a SQL operator, so only skip a leading comment...
                 if remaining.starts_with("--")
                     || is_hash_comment(remaining)
                     || (remaining.starts_with("//")
