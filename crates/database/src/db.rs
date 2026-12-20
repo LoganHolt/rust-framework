@@ -54,7 +54,7 @@ pub use self::builder::{
     Builder, Condition, Direction, Expr, InOrderOfColumn, IntoColumn, IntoCondition, IntoExpr, IntoList, IntoRows,
     IntoSelections, IntoUpdates, IntoVector, MultipleRecordsFound, Order, OrderColumn, Raw, RecordNotFound, Search,
     Selection, Source, Sql, Values, Vector, all, any, any_present, col, excluded, exists, expr, random, search, sub,
-    table, union, union_all, vector,
+    table, union, union_all, values, vector,
 };
 /// What the framework's search crate reads from conditions, orders, and queries. `laravel`
 /// doesn't export them.
@@ -96,7 +96,6 @@ pub use self::{
     record_id::{RecordId, RecordKey},
     surreal::{EncodedSurreal, Surreal},
 };
-pub use crate::__db_values as values;
 pub use laravel_rust_database_macros::{Embed, FromRow, Json, migrations, query, raw, seeder};
 #[doc(hidden)]
 pub use serde::Serialize as __Serialize;

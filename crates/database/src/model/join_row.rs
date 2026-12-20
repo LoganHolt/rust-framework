@@ -463,6 +463,8 @@ macro_rules! __model_joined {
     };
 }
 
+pub use __model_joined as joined;
+
 /// A value for a join row's column of type `T`, which [`joined!`](crate::model::joined) accepts.
 ///
 /// Every column accepts a `T` or a reference to one. A `String` column also accepts a `&str`, and

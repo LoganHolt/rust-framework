@@ -52,6 +52,14 @@ jobs:
       - name: Check with --no-default-features
         run: cargo check --no-default-features --all-targets
 
+      - name: Check the missing database driver message
+        run: |
+          if cargo check --no-default-features --features database --lib --message-format short 2> "$RUNNER_TEMP/database.log"; then
+            exit 1
+          fi
+
+          grep -F "enable a database driver feature" "$RUNNER_TEMP/database.log"
+
       - name: Check the remote SurrealDB driver without an embedded engine
         run: cargo check --no-default-features --features database-surrealdb
 

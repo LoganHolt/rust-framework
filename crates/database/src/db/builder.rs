@@ -834,3 +834,5 @@ macro_rules! __db_values {
         $crate::db::Values::new() $(.set($crate::__db_values!(@key $key), $value))*
     };
 }
+
+pub use __db_values as values;
