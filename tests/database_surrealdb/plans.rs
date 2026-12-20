@@ -217,7 +217,7 @@ async fn compound_index_bounds_and_repeated_ids_over_rpc() -> laravel::Result<()
     for scheme in ["surreal+ws", "surreal+http"] {
         let mut url = crate::support::surreal_url("plans")?;
         url.set_scheme(scheme).unwrap();
-        plans(ConnectionConfig::new(url.to_string())).await?;
+        crate::support::surreal_fixture(plans(ConnectionConfig::new(url.to_string()))).await?;
     }
     Ok(())
 }

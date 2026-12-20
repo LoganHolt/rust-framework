@@ -20,7 +20,7 @@ async fn native_graph_and_search_queries_keep_their_types_over_rpc() -> laravel:
             let mut endpoint = url()?;
             endpoint.set_scheme(scheme).unwrap();
             let db = connect(ConnectionConfig::new(endpoint.to_string()))?;
-            indexed_neighbors(&db, index).await?;
+            crate::support::surreal_fixture(indexed_neighbors(&db, index)).await?;
             db.query(
                 "ALTER TABLE docs PERMISSIONS FOR select WHERE published;
                  UPDATE docs:1 SET embedding = [1,0.1]",
@@ -61,7 +61,7 @@ async fn pooled_variables_and_upsert_conflicts_stay_in_scope() -> laravel::Resul
         let mut endpoint = url()?;
         endpoint.set_scheme(scheme).unwrap();
         let db = connect(ConnectionConfig::new(endpoint.to_string()).max_connections(1))?;
-        scoped_writes(&db).await?;
+        crate::support::surreal_fixture(scoped_writes(&db)).await?;
     }
     Ok(())
 }
@@ -70,7 +70,7 @@ async fn pooled_variables_and_upsert_conflicts_stay_in_scope() -> laravel::Resul
 #[ignore = "requires a disposable 4.1 server in LARAVEL_TEST_SURREALDB_URL"]
 async fn online_indexes_and_transaction_modes_use_the_server_guarantees() -> laravel::Result<()> {
     let db = connect(crate::support::surreal_database("indexes")?)?;
-    online_indexes(&db).await?;
+    crate::support::surreal_fixture(online_indexes(&db)).await?;
     transaction_modes(&db).await
 }
 
@@ -88,7 +88,7 @@ async fn cursors_preserve_shapes_and_report_the_original_failure() -> laravel::R
         endpoint.set_scheme(scheme).unwrap();
         let db = connect(ConnectionConfig::new(endpoint.to_string()))?;
         cursor_results(&db).await?;
-        redacted_errors(&db).await?;
+        crate::support::surreal_fixture(redacted_errors(&db)).await?;
     }
     Ok(())
 }
@@ -124,7 +124,7 @@ async fn concurrent_schema_changes_create_each_index_once() -> laravel::Result<(
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         Ok::<_, laravel::Error>(())
     });
-    futures_util::future::try_join_all(builds).await?;
+    crate::support::surreal_fixture(futures_util::future::try_join_all(builds)).await?;
     Ok(())
 }
 
@@ -224,10 +224,12 @@ async fn websocket_live_fulltext_uses_the_previous_value_on_delete() -> laravel:
     use laravel::db::LiveAction;
     use tokio::time::{Duration, timeout};
     let db = connect(ConnectionConfig::new(url()?.to_string()))?;
-    db.query("DEFINE TABLE IF NOT EXISTS live_search SCHEMALESS;
-              DEFINE ANALYZER IF NOT EXISTS live_ft TOKENIZERS blank, class FILTERS lowercase;
-              DEFINE INDEX IF NOT EXISTS ft_title ON live_search FIELDS title FULLTEXT ANALYZER live_ft BM25 HIGHLIGHTS")
-        .statement().await?;
+    let setup = db.query(
+        "DEFINE TABLE IF NOT EXISTS live_search SCHEMALESS;
+         DEFINE ANALYZER IF NOT EXISTS live_ft TOKENIZERS blank, class FILTERS lowercase;
+         DEFINE INDEX IF NOT EXISTS ft_title ON live_search FIELDS title FULLTEXT ANALYZER live_ft BM25 HIGHLIGHTS",
+    );
+    crate::support::surreal_fixture(setup.statement()).await?;
     let term = "rust";
     let mut live = db::query!(db, "LIVE SELECT * FROM live_search WHERE title @0@ {term}")
         .live(4)

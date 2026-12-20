@@ -390,7 +390,8 @@ async fn dropping_columns_and_indexes_over_rpc() -> laravel::Result<()> {
     for scheme in ["surreal+ws", "surreal+http"] {
         let mut url = crate::support::surreal_url("drafts")?;
         url.set_scheme(scheme).unwrap();
-        drop_columns(&connect(ConnectionConfig::new(url.to_string()))?).await?;
+        let db = connect(ConnectionConfig::new(url.to_string()))?;
+        crate::support::surreal_fixture(drop_columns(&db)).await?;
     }
     Ok(())
 }

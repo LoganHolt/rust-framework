@@ -144,7 +144,7 @@ async fn models_follow_edges_over_rpc() -> laravel::Result<()> {
     for scheme in ["surreal+ws", "surreal+http"] {
         let mut url = crate::support::surreal_url("edges")?;
         url.set_scheme(scheme).unwrap();
-        edges(url.as_str(), scheme == "surreal+ws").await?;
+        crate::support::surreal_fixture(edges(url.as_str(), scheme == "surreal+ws")).await?;
     }
     Ok(())
 }

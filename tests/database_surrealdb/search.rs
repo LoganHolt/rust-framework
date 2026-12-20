@@ -94,7 +94,7 @@ async fn hybrid_ranking_filters_each_list_and_breaks_ties_by_key() -> laravel::R
         let mut url = crate::support::surreal_url("hybrid")?;
         url.set_scheme(scheme).unwrap();
         let db = connect(ConnectionConfig::new(url.to_string()))?;
-        articles(&db).await?;
+        crate::support::surreal_fixture(articles(&db)).await?;
         verify(auth::reader_config(&db, url).await?).await?;
         db.close().await;
     }

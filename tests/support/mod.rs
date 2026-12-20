@@ -216,12 +216,15 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 }
 
 // SurrealDB 4.1 can report a write conflict for simultaneous index
-// builds in separate databases. Serialize fixture DDL only. The tests
-// still run their workers and competing application queries concurrently.
+// builds in separate databases. Limit how many portable scenarios
+// share the server and give migrations and groups of index builds
+// exclusive access. Workers within each test still run concurrently.
+#[cfg(feature = "database-surrealdb")]
+pub static SURREAL_SCHEMA: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_with_max_readers((), 4);
+
 #[cfg(feature = "database-surrealdb")]
 pub async fn surreal_fixture<T>(setup: impl Future<Output = T>) -> T {
-    static SCHEMA: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = SCHEMA.lock().await;
+    let _guard = SURREAL_SCHEMA.write().await;
     setup.await
 }
 
@@ -272,6 +275,7 @@ macro_rules! on_each_database {
                 #[tokio::test]
                 #[ignore = "requires LARAVEL_TEST_SURREALDB_URL pointing to a disposable root instance"]
                 async fn $scenario() -> laravel::Result<()> {
+                    let _guard = crate::support::SURREAL_SCHEMA.read().await;
                     super::$scenario(super::app(crate::support::surreal_database($database)?)).await
                 }
             )*
