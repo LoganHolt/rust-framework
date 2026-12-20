@@ -6,7 +6,7 @@
 //! laravel-rust = { version = "0.2", features = ["ai"] }
 //! ```
 //!
-//! Run a one-off prompt with [`prompt`] or [`agent`], or define a reusable [`Agent`] with
+//! Run a one-off prompt with [`prompt`] or [`agent`](fn@agent), or define a reusable [`Agent`] with
 //! `#[agent]` and `#[tool]`:
 //!
 //! ```no_run
