@@ -178,7 +178,7 @@ async fn parity(urls: [&str; 3]) -> laravel::Result<()> {
     for (db, url) in [first, second, restored].into_iter().zip(urls) {
         verify(&db).await?;
         if !url.starts_with("surreal+mem:") {
-            let reader = server::catalog_reader(&db, url::Url::parse(url)?).await?;
+            let reader = auth::catalog_reader(&db, url::Url::parse(url)?).await?;
             assert_eq!(reader.table("editions").count().await?, 0);
             assert_eq!(
                 reader.table("catalog").pluck::<String>("label").await?,
@@ -327,7 +327,8 @@ async fn references(db: &Connection, interactive: bool) -> laravel::Result<()> {
     db.query("CREATE books:1; CREATE books:2; CREATE books:3; CREATE readers:1; CREATE editions:1")
         .statement()
         .await?;
-    assert!(db.table("books").filter(col("id").eq(1)).delete().await.is_err());
+    let error = db.table("books").filter(col("id").eq(1)).delete().await.unwrap_err();
+    assert!(db::is_foreign_key_violation(&error));
     assert_eq!(db.table("readers").delete().await?, 1);
     assert_eq!(links.count().await?, 1);
     assert_eq!(links.value::<RecordId>("source").await?, Some(source));
@@ -348,7 +349,8 @@ async fn references(db: &Connection, interactive: bool) -> laravel::Result<()> {
         assert!(second.commit().await.is_err());
         assert_eq!(links.value::<RecordId>("book").await?, Some(RecordId::new("books", 2)));
         assert_eq!(db.table("books").filter(col("id").is_in([1, 3])).delete().await?, 2);
-        assert!(db.table("books").delete().await.is_err());
+        let error = db.table("books").delete().await.unwrap_err();
+        assert!(db::is_foreign_key_violation(&error));
     }
     assert_eq!(db.table("editions").delete().await?, 1);
     assert_eq!(links.count().await?, 0);

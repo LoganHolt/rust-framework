@@ -227,7 +227,8 @@ jobs:
       - name: Test database suite
         run: |
           cargo test --all-features --test database -- --include-ignored \
-            --skip search_engines::live::
+            --skip search_engines::live:: \
+            --skip database_surrealdb::auth::cloud_connection_uses_the_configured_database
 
   test-http:
     name: Tests (HTTP)

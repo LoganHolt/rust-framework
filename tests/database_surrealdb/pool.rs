@@ -12,6 +12,23 @@ fn url() -> laravel::Result<url::Url> {
     crate::support::surreal_url("pool")
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable 4.1 server in LARAVEL_TEST_SURREALDB_URL"]
+async fn concurrent_first_connections_can_select_the_same_new_database() -> laravel::Result<()> {
+    let mut url = url()?;
+    let namespace = format!("library_{}", laravel::str::uuid7().simple());
+    url.set_path(&format!("/{namespace}/catalog"));
+    let db = connect(ConnectionConfig::new(url.to_string()).max_connections(8))?;
+    let sessions = (0..8).map(|_| db.query("RETURN session::db()").scalar::<String>());
+    for name in futures_util::future::try_join_all(sessions).await? {
+        assert_eq!(name.as_deref(), Some("catalog"));
+    }
+    db.query(db::AssertSqlSafe(format!("REMOVE NAMESPACE {namespace}")))
+        .statement()
+        .await?;
+    Ok(())
+}
+
 enum Reply {
     Drop,
     Hold(oneshot::Sender<()>, oneshot::Receiver<()>),

@@ -70,25 +70,25 @@ impl Options {
     pub(crate) fn login(&mut self) -> Option<(PasswordRequest, &mut Option<String>)> {
         let o = &mut self.settings;
         let port = o.resolved_port();
-        match o.auth_level {
-            Auth::None => None,
-            Auth::Token => Some((PasswordRequest::new(&o.host, port, "token"), &mut o.token)),
-            _ => Some((
-                PasswordRequest::new(&o.host, port, o.username.as_deref()?),
-                &mut o.password,
-            )),
-        }
+        let (user, secret) = match (o.auth_level, o.bearer_access.as_deref()) {
+            (Auth::None, _) => return None,
+            (Auth::Token, _) => ("token", &mut o.token),
+            (_, Some(access)) => (access, &mut o.bearer_key),
+            _ => (o.username.as_deref()?, &mut o.password),
+        };
+        Some((PasswordRequest::new(&o.host, port, user), secret))
     }
 
     pub(crate) fn check_provider(&self, provider: bool) -> Result<()> {
         let o = &self.settings;
+        let supplied = o.password.is_some() || o.token.is_some() || o.bearer_key.is_some();
         match o.auth_level {
             Auth::None if provider => Err(fail("a SurrealDB password provider requires authentication")),
             Auth::None => Ok(()),
-            _ if provider && (o.password.is_some() || o.token.is_some()) => Err(fail(
+            _ if provider && supplied => Err(fail(
                 "specify either a SurrealDB credential or a password provider, not both",
             )),
-            _ if !provider && o.password.is_none() && o.token.is_none() => Err(fail(
+            _ if !provider && !supplied => Err(fail(
                 "the SurrealDB connection requires a credential or a password provider",
             )),
             _ => Ok(()),
@@ -194,6 +194,8 @@ fn parse(raw: &str) -> Result<SurrealOptions> {
                     _ => return Err(fail("unknown SurrealDB authentication level")),
                 }
             }
+            "access" => options.bearer_access = Some(value.into_owned()),
+            "key" => options.bearer_key = Some(value.into_owned()),
             "token" => options.token = Some(value.into_owned()),
             "sslmode" if value == "verify-full" && protocol.secure() => {}
             "sslmode" if value == "disable" && !protocol.secure() && !protocol.embedded() => {}
@@ -264,6 +266,27 @@ fn validate(o: &mut SurrealOptions, base: &Path) -> Result<()> {
     if !o.protocol.secure() && (o.ssl_root_cert.is_some() || o.ssl_client_cert.is_some()) {
         return Err(fail("SurrealDB certificate options require WSS or HTTPS"));
     }
+    if let Some(access) = &o.bearer_access {
+        if access.trim().is_empty() || access.chars().any(char::is_control) {
+            return Err(fail("SurrealDB requires a bearer access method name"));
+        }
+        if o.bearer_key.as_ref().is_some_and(|key| key.trim().is_empty()) {
+            return Err(fail("SurrealDB requires a non-empty bearer key"));
+        }
+        if matches!(o.auth_level, Auth::Token | Auth::None)
+            || o.username.is_some()
+            || o.password.is_some()
+            || o.token.is_some()
+        {
+            return Err(fail(
+                "SurrealDB bearer access requires a scope and no other credentials",
+            ));
+        }
+        return Ok(());
+    }
+    if o.bearer_key.is_some() {
+        return Err(fail("a SurrealDB bearer key requires an access method"));
+    }
     match o.auth_level {
         Auth::None if o.username.is_some() || o.password.is_some() || o.token.is_some() => {
             Err(fail("credentials require SurrealDB authentication"))
@@ -327,6 +350,26 @@ mod tests {
     }
 
     #[test]
+    fn bearer_access_accepts_a_key_or_a_provider() -> Result<()> {
+        let url = "surreal+wss://localhost/library/catalog?auth_level=database&access=books";
+        let mut options = remote(url, Some("reader:8443"))?;
+        assert!(options.check_provider(false).is_err());
+        options.check_provider(true)?;
+        let (request, key) = options.login().unwrap();
+        assert_eq!(request.username, "books");
+        assert_eq!(request.host, "reader");
+        assert_eq!(request.port, 8443);
+        assert!(key.is_none());
+
+        let mut options = remote(&format!("{url}&key=secret%2Bvalue"), None)?;
+        options.check_provider(false)?;
+        assert!(options.check_provider(true).is_err());
+        assert_eq!(options.login().unwrap().1.as_deref(), Some("secret+value"));
+        assert!(!format!("{options:?}").contains("secret"));
+        Ok(())
+    }
+
+    #[test]
     fn typed_options_use_the_same_validation_and_defaults_as_urls() -> Result<()> {
         let options = SurrealOptions::default()
             .namespace("library")
@@ -352,6 +395,7 @@ mod tests {
             Some(Path::new("/app/storage/db%2Ftest"))
         );
         assert_eq!(options.endpoint()?, "surrealkv:///app/storage/db%252Ftest");
+        assert!(options.check_provider(true).is_err());
         assert!(remote("surreal+kv://local/catalog?path=data%3Fsync%3Dnever", None).is_err());
         Ok(())
     }

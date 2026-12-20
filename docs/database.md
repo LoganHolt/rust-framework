@@ -120,6 +120,8 @@ Supply the password using a [password provider](#short-lived-passwords), or incl
 
 For a TLS-enabled server or [SurrealDB Cloud](https://surrealdb.com/docs/operate/instances/connect/via-sdk), use `surreal+wss://writer@db.example.org/library/catalog?auth_level=database` with the host assigned to your instance. Laravel verifies the hostname and certificate. Use `sslrootcert` for a private certificate authority, and supply `sslcert` and `sslkey` together for a client certificate.
 
+If you have a [bearer grant](https://surrealdb.com/docs/reference/query-language/statements/access), specify the scope and name of the [access method](https://surrealdb.com/docs/reference/query-language/statements/define/access). For example, `surreal+wss://db.example.org/library/catalog?auth_level=database&access=readers` signs in through the `readers` method on the `catalog` database. Omit the username and password. The [password provider](#short-lived-passwords) receives `readers` as the username and returns the grant key for each new connection. You can also set `bearer_access` and `bearer_key` on `SurrealOptions`.
+
 For a short-lived database token, omit the username and use `?auth_level=token` with a password provider. The provider receives `token` as the username and returns the token used to authenticate with the database. A Cloud management token cannot authenticate database queries. Choose a `max_lifetime` shorter than the token lifetime. The pool asks for a fresh token when it replaces a connection. If an active query encounters an expired session, Laravel reports the error without replaying the query.
 
 For tests or a local application, both embedded features include the base driver. The first path component after the scheme names the namespace. All connections in one pool share the same store.
@@ -954,7 +956,7 @@ pub async fn subscribe(
 }
 ```
 
-Laravel provides helpers to classify common database errors. With SurrealDB, a duplicate record ID or a violation of a unique index counts as a unique violation.
+Laravel provides helpers to classify common database errors.
 
 | Helper | Matches |
 | --- | --- |
@@ -963,7 +965,9 @@ Laravel provides helpers to classify common database errors. With SurrealDB, a d
 | `db::is_check_violation(&error)` | `CHECK` constraint violation |
 | `db::is_lost_connection(&error)` | Dropped connection, server restart, or failed-over read-only primary |
 
-If Laravel loses the connection while running a query, it reconnects and tries the query once more. This applies to both reads and writes, except for cursors and queries inside a transaction.
+On SurrealDB, duplicate record IDs and unique index conflicts count as unique violations. A failed `ASSERT` counts as a check violation and `ON DELETE REJECT` counts as a foreign key violation. A required field that rejects `NONE` or `NULL` can report `db::ErrorKind::NotNullViolation`. Where SurrealDB 4.1 doesn't identify a specific constraint, Laravel recognizes the corresponding engine messages. Ambiguous errors keep `db::ErrorKind::Other`.
+
+On the SQL drivers, Laravel retries a query once on a new connection if the connection drops. This applies to both reads and writes, except for cursors and queries inside a transaction. Laravel never replays a SurrealQL query after a lost connection. A query that returns rows may already have written to the database.
 
 If the database commits a write before the connection drops, the retry can apply it twice. For example, to prevent duplicate orders, give each order a unique reference and enforce it with a unique index.
 

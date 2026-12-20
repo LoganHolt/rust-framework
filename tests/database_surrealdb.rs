@@ -2,6 +2,7 @@
 
 #[cfg(feature = "database-surrealdb-mem")]
 pub(super) mod application;
+mod auth;
 mod edges;
 mod maintenance;
 #[cfg(feature = "database-surrealdb-mem")]
@@ -115,6 +116,14 @@ async fn rejects_invalid_options_without_displaying_credentials() -> laravel::Re
         "surreal+mem://ns/db?path=secret-value",
         "surreal+kv://ns/db?unknown=secret-value",
         "surreal+wss://localhost/ns/db?token=secret-value&auth_level=database",
+        "surreal+wss://localhost/ns/db?key=secret-value",
+        "surreal+wss://localhost/ns/db?access=&key=secret-value",
+        "surreal+wss://localhost/ns/db?access=secret-value&key=",
+        "surreal+wss://localhost/ns/db?access=books&key=secret-value&auth_level=none",
+        "surreal+wss://localhost/ns/db?access=books&key=secret-value&auth_level=token",
+        "surreal+wss://localhost/ns/db?access=books&token=secret-value",
+        "surreal+wss://user:secret-value@localhost/ns/db?access=books",
+        "surreal+mem://ns/db?access=books&key=secret-value",
         "surreal://a:secret-value@localhost/ns/db?auth_level=none",
     ] {
         let db = connect(ConnectionConfig::new(url))?;
@@ -209,9 +218,67 @@ async fn native_mutations(db: &Connection) -> laravel::Result<()> {
     Ok(())
 }
 
+async fn constraint_errors(db: &Connection) -> laravel::Result<()> {
+    use db::ErrorKind::{CheckViolation, ForeignKeyViolation, NotNullViolation, Other};
+
+    db.query(
+        "DEFINE TABLE editions SCHEMAFULL;
+         DEFINE FIELD title ON editions TYPE string;
+         DEFINE FIELD copies ON editions TYPE int DEFAULT 0 ASSERT $value >= 0;
+         DEFINE FIELD sizes ON editions TYPE option<array<int>>;
+         DEFINE FIELD note ON editions TYPE any ASSERT $value != NONE AND $value != NULL;
+         CREATE editions:original SET title = 'Atlas';
+         DEFINE TABLE loans;
+         DEFINE FIELD edition ON loans TYPE record<editions> REFERENCE ON DELETE CASCADE;
+         CREATE loans:one SET edition = editions:original;
+         DEFINE TABLE holds;
+         DEFINE FIELD loan ON holds TYPE record<loans> REFERENCE ON DELETE REJECT;
+         CREATE holds:one SET loan = loans:one",
+    )
+    .statement()
+    .await?;
+
+    for (query, expected) in [
+        (
+            "CREATE editions:private SET title = 'Atlas', copies = -123456",
+            CheckViolation,
+        ),
+        ("CREATE editions:private", NotNullViolation),
+        ("CREATE editions:private SET title = NONE", NotNullViolation),
+        ("CREATE editions:private SET title = NULL", NotNullViolation),
+        (
+            "CREATE editions:private SET title = 'Atlas', note = NULL",
+            NotNullViolation,
+        ),
+        ("DELETE loans:one", ForeignKeyViolation),
+        ("DELETE editions:original", ForeignKeyViolation),
+        ("CREATE editions:private SET title = 'Atlas', copies = 'NONE'", Other),
+        ("CREATE editions:private SET title = 'Atlas', sizes = [1, NULL]", Other),
+        (
+            "THROW 'Found 1 for field `n`, with record `t:1`, but field must conform to: false'",
+            Other,
+        ),
+    ] {
+        let error = db.query(query).statement().await.unwrap_err();
+        let server = error
+            .downcast_ref::<db::DatabaseError>()
+            .and_then(db::DatabaseError::as_server_error)
+            .unwrap();
+        assert_eq!(server.kind, expected, "{query}");
+        assert_eq!(db::is_check_violation(&error), expected == CheckViolation);
+        assert_eq!(db::is_foreign_key_violation(&error), expected == ForeignKeyViolation);
+        for value in ["private", "123456", "loans:one", "editions:original", "holds:one"] {
+            assert!(!format!("{error:?}").contains(value));
+        }
+    }
+    assert_eq!(db.table("editions").count().await?, 1);
+    Ok(())
+}
+
 async fn redacted_errors(db: &Connection) -> laravel::Result<()> {
     use futures_util::TryStreamExt as _;
 
+    constraint_errors(db).await?;
     db.schema()
         .create("books", |table| {
             table.id();

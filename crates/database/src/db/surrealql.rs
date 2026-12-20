@@ -269,6 +269,7 @@ pub(super) fn may_write(sql: &str) -> bool {
                 | "UPSERT"
                 | "RELATE"
                 | "DELETE"
+                | "ACCESS"
                 | "DEFINE"
                 | "REMOVE"
                 | "ALTER"
@@ -330,6 +331,7 @@ fn known(operation: &str) -> bool {
             | "UPSERT"
             | "RELATE"
             | "DELETE"
+            | "ACCESS"
             | "DEFINE"
             | "REMOVE"
             | "INFO"
@@ -462,6 +464,9 @@ mod tests {
             );
         }
         assert_eq!(target("SELECT * FROM $input"), Some(("SELECT".into(), None)));
+        let grant = "ACCESS catalog ON DATABASE GRANT FOR USER reader";
+        assert_eq!(target(grant), Some(("ACCESS".into(), None)));
+        assert!(may_write(grant));
         assert!(target("sensitive").is_none());
     }
 

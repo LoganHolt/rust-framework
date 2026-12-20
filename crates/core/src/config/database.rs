@@ -548,7 +548,8 @@ pub struct PasswordRequest {
     pub host: String,
     /// The server's TCP port.
     pub port: u16,
-    /// The user that the connection logs in as.
+    /// The user that the connection logs in as. SurrealDB passes the access
+    /// method name for a bearer grant and `token` for a database token.
     pub username: String,
 }
 

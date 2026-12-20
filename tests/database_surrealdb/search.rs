@@ -95,7 +95,7 @@ async fn hybrid_ranking_filters_each_list_and_breaks_ties_by_key() -> laravel::R
         url.set_scheme(scheme).unwrap();
         let db = connect(ConnectionConfig::new(url.to_string()))?;
         articles(&db).await?;
-        verify(super::server::reader_config(&db, url).await?).await?;
+        verify(auth::reader_config(&db, url).await?).await?;
         db.close().await;
     }
     Ok(())

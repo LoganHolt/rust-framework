@@ -38,12 +38,12 @@ impl SurrealProtocol {
 /// The scope of the credentials used to sign in to a SurrealDB session.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SurrealAuthLevel {
-    /// A system user defined on the root.
+    /// A system user or bearer access method defined on the root.
     #[default]
     Root,
-    /// A system user defined on the selected namespace.
+    /// A system user or bearer access method defined on the selected namespace.
     Namespace,
-    /// A system user defined on the selected database.
+    /// A system user or bearer access method defined on the selected database.
     Database,
     /// An access token for the database (not a Cloud management token).
     Token,
@@ -53,7 +53,7 @@ pub enum SurrealAuthLevel {
 
 /// A SurrealDB connection. Namespace and database are both required, including for embedded engines.
 ///
-/// Passwords and database tokens can also come from
+/// Passwords, bearer keys and database tokens can also come from
 /// [a provider](super::ConnectionConfig::password_provider) at connection time.
 #[derive(Clone)]
 #[non_exhaustive]
@@ -72,6 +72,10 @@ pub struct SurrealOptions {
     pub path: Option<PathBuf>,
     /// Credential scope. Defaults to the root for remote connections.
     pub auth_level: SurrealAuthLevel,
+    /// Name of the bearer access method at the chosen scope.
+    pub bearer_access: Option<String>,
+    /// Key for the bearer grant, unless supplied by the password provider.
+    pub bearer_key: Option<String>,
     /// System user at the chosen scope.
     pub username: Option<String>,
     /// System user password, unless supplied by the password provider.
@@ -113,6 +117,8 @@ impl SurrealOptions {
             database: String::new(),
             path: None,
             auth_level: SurrealAuthLevel::Root,
+            bearer_access: None,
+            bearer_key: None,
             username: None,
             password: None,
             token: None,
@@ -214,6 +220,20 @@ impl SurrealOptions {
     #[must_use]
     pub fn password(mut self, password: impl Into<String>) -> Self {
         self.password = Some(password.into());
+        self
+    }
+
+    /// Sign in through a named bearer access method at the selected scope.
+    /// Supply its [key](Self::bearer_key) or use a password provider.
+    #[must_use]
+    pub fn bearer_access(mut self, access: impl Into<String>) -> Self {
+        self.bearer_access = Some(access.into());
+        self
+    }
+
+    #[must_use]
+    pub fn bearer_key(mut self, key: impl Into<String>) -> Self {
+        self.bearer_key = Some(key.into());
         self
     }
 

@@ -1,6 +1,7 @@
 //! A pool slot owns a session. The SDK moves that session into an interactive
 //! transaction and returns it only after a successful commit or cancellation.
 
+mod auth;
 mod codec;
 mod error;
 pub(crate) mod live;
@@ -14,11 +15,12 @@ use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use surrealdb::engine::any::{self, Any};
 use surrealdb::method::{Query, StreamItem, Transaction};
-use surrealdb::opt::{Config, auth};
+use surrealdb::opt::Config;
 use surrealdb::types::Value as Native;
 use tokio::time::{Instant, timeout_at};
 
-use crate::config::database::{SslMode, SurrealAuthLevel as Auth, SurrealProtocol as Protocol};
+use crate::config::database::{SslMode, SurrealProtocol as Protocol};
+use crate::db::Driver;
 use crate::db::driver::Parameters;
 use crate::db::surrealql::{Statement, statements};
 use crate::db::transaction::Lifecycle;
@@ -102,37 +104,21 @@ impl SurrealConn {
             connect().await?
         };
 
-        let username = o.username.clone().unwrap_or_default();
-        let password = o.password.clone().unwrap_or_default();
-        let namespace = o.namespace.clone();
-        let database = o.database.clone();
-        let auth = match o.auth_level {
-            Auth::None => Ok(()),
-            Auth::Root => client.signin(auth::Root { username, password }).await.map(|_| ()),
-            Auth::Namespace => client
-                .signin(auth::Namespace {
-                    namespace,
-                    username,
-                    password,
-                })
-                .await
-                .map(|_| ()),
-            Auth::Database => client
-                .signin(auth::Database {
-                    namespace,
-                    database,
-                    username,
-                    password,
-                })
-                .await
-                .map(|_| ()),
-            Auth::Token => client
-                .authenticate(o.token.clone().unwrap_or_default())
-                .await
-                .map(|_| ()),
-        };
-        auth.map_err(|_| protocol("SurrealDB authentication failed"))?;
-        client.use_ns(&o.namespace).use_db(&o.database).await?;
+        auth::authenticate(&client, o)
+            .await
+            .map_err(|err| error::authentication(&err))?;
+
+        // USE may create both the namespace and the database. Two new sessions
+        // can race on either creation. Retry only USE, before any user query.
+        let mut conflicts = 0;
+        while let Err(error) = client.use_ns(&o.namespace).use_db(&o.database).await {
+            let error = DatabaseError::from(error);
+            if conflicts == 2 || !error.is_retryable(Driver::SurrealDb) {
+                return Err(error);
+            }
+            conflicts += 1;
+        }
+
         let mut scope = client.query("RETURN session::ns(); RETURN session::db()").await?;
         if check(&mut scope)? != 2
             || scope.take::<Native>(0)? != Native::String(o.namespace.clone())

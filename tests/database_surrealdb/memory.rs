@@ -11,6 +11,15 @@ fn memory() -> laravel::Result<Connection> {
 }
 
 #[tokio::test]
+async fn embedded_connections_refuse_a_password_provider() -> laravel::Result<()> {
+    let config = ConnectionConfig::new("surreal+mem://test/main")
+        .password_provider(|_| async { panic!("embedded connections have no password") });
+    let error = connect(config)?.query("RETURN true").select().await.unwrap_err();
+    assert!(error.to_string().contains("password provider"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn pooled_variables_and_upsert_conflicts_stay_in_scope() -> laravel::Result<()> {
     let db = connect(ConnectionConfig::new("surreal+mem://test/main").max_connections(1))?;
     scoped_writes(&db).await
