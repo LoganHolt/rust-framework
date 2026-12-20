@@ -36,10 +36,12 @@ struct NewProject {
 async fn store(Valid(form): Valid<NewProject>) -> laravel::Result<Json<Project>> {
     let name = form.name;
     let project = db::transaction(async |tx| {
-        let project = db::query!(tx, "INSERT INTO projects (name) VALUES ({name}) RETURNING id, name")
-            .insert_returning_as::<Project>()
-            .await?
-            .or_abort(500)?;
+        let insert = if tx.driver().is_surrealdb() {
+            db::query!(tx, "CREATE projects SET name = {name} RETURN id, name")
+        } else {
+            db::query!(tx, "INSERT INTO projects (name) VALUES ({name}) RETURNING id, name")
+        };
+        let project = insert.insert_returning_as::<Project>().await?.or_abort(500)?;
         db::after_commit(async || Ok(())).await?;
         ProjectCreated.dispatch().await?;
         Ok(project)
@@ -67,11 +69,11 @@ async fn first_project() -> laravel::Result<Json<Project>> {
     Ok(Json(tokio::time::timeout(Duration::from_secs(5), polled).await??))
 }
 
-fn application() -> Application {
+fn application(url: &'static str) -> Application {
     Application::configure()
         .replace_env(Env::default())
-        .with_config(|config, _| {
-            let mut connection = ConnectionConfig::new("sqlite::memory:");
+        .with_config(move |config, _| {
+            let mut connection = ConnectionConfig::new(url);
             connection.max_connections = 1;
             config.database.default = "primary".into();
             config.database.connections.insert("primary".into(), connection);
@@ -87,7 +89,7 @@ fn application() -> Application {
 
 #[tokio::test]
 async fn handlers_that_validate_query_and_commit_compile_and_run() -> laravel::Result<()> {
-    let app = application();
+    let app = application("sqlite::memory:");
     app.scope(async || {
         db::query!("CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)")
             .statement()
@@ -108,5 +110,34 @@ async fn handlers_that_validate_query_and_commit_compile_and_run() -> laravel::R
         .assert_ok()
         .assert_json(serde_json::json!({ "id": 1, "name": "Laravel" }));
 
+    Ok(())
+}
+
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test]
+async fn surrealdb_handlers_validate_query_and_commit() -> laravel::Result<()> {
+    let app = application("surreal+mem://test/main");
+    app.scope(async || {
+        db::default_connection()?
+            .schema()
+            .create("projects", |table| {
+                table.id();
+                table.string("name").unique();
+            })
+            .await
+    })
+    .await?;
+    app.post("/api/projects")
+        .json(serde_json::json!({ "name": "Laravel" }))
+        .await
+        .assert_ok();
+    app.post("/api/projects")
+        .json(serde_json::json!({ "name": "Laravel" }))
+        .await
+        .assert_unprocessable();
+    app.get("/api/projects/first")
+        .await
+        .assert_ok()
+        .assert_json(serde_json::json!({ "id": 1, "name": "Laravel" }));
     Ok(())
 }

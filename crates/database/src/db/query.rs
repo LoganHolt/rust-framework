@@ -326,6 +326,26 @@ struct ReadyQuery<'c> {
     location: &'static Location<'static>,
 }
 
+impl ReadyQuery<'_> {
+    fn may_write(&self) -> bool {
+        #[cfg(feature = "database-surrealdb")]
+        if self.source.entry().driver.is_surrealdb() {
+            return super::surrealql::may_write(self.sql.as_str());
+        }
+        false
+    }
+
+    fn debug_sql(&self) -> std::borrow::Cow<'_, str> {
+        let driver = self.source.entry().driver;
+        if driver.is_surrealdb() {
+            return super::sanitize::sanitize(self.sql.as_str(), driver)
+                .unwrap_or_else(|| "[omitted]".into())
+                .into();
+        }
+        self.sql.as_str().into()
+    }
+}
+
 enum QueryState<'c> {
     Ready(Box<ReadyQuery<'c>>),
     Failed(Error),
@@ -340,7 +360,7 @@ enum QueryState<'c> {
 /// Writes, such as [`insert`](Self::insert), and every `_returning` method use the writer.
 ///
 /// If the connection drops, Laravel retries the query once on a new connection, except for
-/// cursors and queries in a transaction. A write can run twice if the server lost the reply.
+/// cursors, queries in a transaction, and SurrealDB queries. A write can run twice if the server lost the reply.
 #[must_use = "a query does nothing until it is executed"]
 pub struct Query<'c>(QueryState<'c>);
 
@@ -351,7 +371,7 @@ impl fmt::Debug for Query<'_> {
                 .debug_struct("Query")
                 .field("connection", &ready.source.entry().name)
                 .field("driver", &ready.source.entry().driver)
-                .field("sql", &ready.sql.as_str())
+                .field("sql", &ready.debug_sql())
                 .field("bindings", &ready.bindings)
                 .field("force_write", &ready.force_write)
                 .finish_non_exhaustive(),
@@ -411,6 +431,10 @@ impl<'c> Query<'c> {
 
         if let QueryState::Ready(ready) = &self.0 {
             match ready.source.entry().driver {
+                #[cfg(feature = "database-surrealdb")]
+                Driver::SurrealDb => {
+                    write!(sql, "$_p{}", ready.bindings.len() + 1).expect("writing to a String cannot fail");
+                }
                 Driver::Postgres => {
                     write!(sql, "${}", ready.bindings.len() + 1).expect("writing to a String cannot fail");
                 }
@@ -421,9 +445,19 @@ impl<'c> Query<'c> {
     }
 
     #[doc(hidden)]
-    pub fn __finish_template(mut self, sql: impl SqlSafeStr, empty_list: bool) -> Self {
+    pub fn __finish_template(mut self, sql: impl SqlSafeStr, empty_list: bool, expands_rows: bool) -> Self {
         if let QueryState::Ready(ready) = &mut self.0 {
             ready.sql = sql.into_sql_str();
+            let _ = expands_rows;
+            #[cfg(feature = "database-surrealdb")]
+            if ready.source.entry().driver.is_surrealdb() {
+                if expands_rows {
+                    ready.params =
+                        Err("SurrealDB object inserts require named fields instead of a SQL row spread".into());
+                } else if !super::surrealql::valid_template(ready.sql.as_str(), ready.bindings.len()) {
+                    ready.params = Err("ambiguous SurrealQL capture or reserved $_p parameter in db::query!".into());
+                }
+            }
             if empty_list {
                 ready.params = Err("SQL expansion requires at least one value or row".into());
             }
@@ -439,9 +473,20 @@ impl<'c> Query<'c> {
         self
     }
 
-    pub(crate) fn with_pending_vectors(mut self, pending: Vec<PendingVector>) -> Self {
-        if let QueryState::Ready(ready) = &mut self.0 {
-            ready.pending_vectors = pending;
+    /// Compile a builder statement for the connection or pinned transaction
+    /// this query already belongs to. Keep its call site for diagnostics.
+    pub(super) fn compile(mut self, statement: super::builder::compile::Statement<'_>) -> Self {
+        let QueryState::Ready(ready) = &mut self.0 else {
+            return self;
+        };
+        let sql = match super::builder::compile::compile(ready.source.entry().driver, statement) {
+            Ok(sql) => sql,
+            Err(error) => return Self::failed(error.at(ready.location)),
+        };
+        ready.sql = super::AssertSqlSafe(sql.text).into_sql_str();
+        ready.pending_vectors = sql.pending_vectors;
+        for value in sql.bindings {
+            self = self.bind(value);
         }
         self
     }
@@ -820,11 +865,66 @@ impl<'c> Query<'c> {
         Ok(())
     }
 
+    /// Subscribe to one SurrealDB `LIVE SELECT` on a dedicated WebSocket
+    /// writer lease. Use a pool with a spare slot for concurrent writes.
+    ///
+    /// The subscription delivers at most `capacity` queued notifications
+    /// before stopping with [`LiveError::Overflow`](super::LiveError::Overflow).
+    /// The SDK may also buffer transport messages internally. Resynchronize
+    /// after an interruption. Await [`close`](super::LiveQuery::close) to
+    /// confirm cancellation on the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a non-WebSocket connection, a transaction,
+    /// invalid capacity, a failed subscription or a query other than one
+    /// `LIVE SELECT`.
+    #[cfg(feature = "database-surrealdb")]
+    pub fn live(self, capacity: usize) -> BoxFuture<'c, Result<super::LiveQuery>> {
+        Box::pin(async move {
+            let mut ready = match self.0 {
+                QueryState::Ready(ready) => *ready,
+                QueryState::Failed(error) => return Err(error),
+            };
+            if !ready.source.entry().driver.is_surrealdb() {
+                return Err(crate::error::fail("live queries require SurrealDB").returned_at(ready.location));
+            }
+            let span = span(Driver::SurrealDb, ready.sql.as_str());
+            resolve_pending_vectors(&mut ready).await?;
+            let (mut info, entry, params) = start(&mut ready, true)?;
+            let Source::Connection(connection) = ready.source else {
+                return Err(crate::error::fail("live queries cannot join a transaction").returned_at(ready.location));
+            };
+            let lease = connection.lease().await.map_err(|e| info.locate(e))?;
+            let started = Instant::now();
+            let result = super::driver::surreal::live::subscribe(
+                lease,
+                ready.sql.as_str(),
+                &params,
+                entry.config.time_precision,
+                capacity,
+                *entry.config.acquire_timeout,
+            )
+            .instrument(span.clone())
+            .await
+            .map_err(|e| info.error(e));
+            info.elapsed = started.elapsed().into();
+            match &result {
+                Ok(_) => entry.record_query(&info),
+                Err(error) => crate::foundation::telemetry::fail(&span, error),
+            }
+            result
+        })
+    }
+
     /// Run the query as a read and return a stream of its rows, read as you poll it.
     ///
     /// Inside a transaction on PostgreSQL, this declares a server-side cursor fetching 1000 rows at
     /// a time so other queries in the transaction can run between batches. On MySQL and SQLite, the
     /// cursor holds the transaction connection until it finishes or drops.
+    /// SurrealDB rows are provisional until the cursor finishes. Drain the
+    /// cursor before committing a transaction. `ONLY` and `RETURN` use the
+    /// buffered response so that array-valued fields retain their shape.
     pub fn cursor(self) -> BoxStream<'c, Result<Row>> {
         let ready = match self.0 {
             QueryState::Ready(ready) => *ready,
@@ -838,8 +938,12 @@ impl<'c> Query<'c> {
         let stream = async_stream::try_stream! {
             let mut ready = ready;
             resolve_pending_vectors(&mut ready).await?;
-            let (mut info, entry, params) = start(&mut ready, true)?;
+            let read = !ready.may_write();
+            let (mut info, entry, params) = start(&mut ready, read)?;
             let precision = entry.config.time_precision;
+            if !read && let Some(state) = entry.routing() {
+                state.mark_modified(true);
+            }
 
             let execution = match ready.source {
                 Source::Transaction { pinned, .. } => {
@@ -855,7 +959,7 @@ impl<'c> Query<'c> {
                     }
                 }
                 source => CursorExecution::Streaming(
-                    source.acquire(true, ready.force_write).await.map_err(|error| info.locate(error))?.0
+                    source.acquire(read, ready.force_write).await.map_err(|error| info.locate(error))?.0
                 ),
             };
 
@@ -923,7 +1027,9 @@ impl<'c> Query<'c> {
                     match rows.try_next().await {
                         Ok(row) => {
                             if !observed {
-                                if let Some(state) = state.as_deref_mut() {
+                                // SurrealDB cannot verify an interrupted stream. Leave
+                                // the statement running until its final outcome arrives.
+                                if !entry.driver.is_surrealdb() && let Some(state) = state.as_deref_mut() {
                                     // Dropping the stream can hide a later error or interrupt a write...
                                     *state = State::NeedsVerification;
                                 }
@@ -931,7 +1037,7 @@ impl<'c> Query<'c> {
                                 entry.record_query(&info);
                                 observed = true;
                             }
-                            if let Some(clean) = clean {
+                            if !entry.driver.is_surrealdb() && let Some(clean) = clean {
                                 clean.store(true, std::sync::atomic::Ordering::Release);
                             }
                             match row {
@@ -1020,8 +1126,16 @@ fn validate_params(driver: Driver, params: &[Value<'static>]) -> std::result::Re
                     return Err(DatabaseError::Encode(error.to_string()));
                 }
             }
+            #[cfg(feature = "database-surrealdb")]
+            Value::RecordId(_) if !driver.is_surrealdb() => {
+                return Err(DatabaseError::Encode(
+                    "record IDs require a SurrealDB connection".into(),
+                ));
+            }
             Value::UnsignedInteger(Some(v))
-                if !matches!(driver, Driver::MySql | Driver::MariaDb) && i64::try_from(*v).is_err() =>
+                if !driver.is_surrealdb()
+                    && !matches!(driver, Driver::MySql | Driver::MariaDb)
+                    && i64::try_from(*v).is_err() =>
             {
                 return Err(DatabaseError::Encode(format!(
                     "unsigned integer {v} exceeds i64::MAX for {driver}"
@@ -1050,7 +1164,7 @@ async fn resolve_pending_vectors(ready: &mut ReadyQuery<'_>) -> Result<()> {
 
     // Partition by `for_query` and deduplicate identical strings so reusing a distance expression...
     // across `select`, `filter`, and `order_by` makes a single embedding request...
-    let mut resolved: Vec<Option<String>> = vec![None; pending.len()];
+    let mut resolved: Vec<Option<Value<'static>>> = vec![None; pending.len()];
     for for_query in [true, false] {
         let mut unique_texts: Vec<String> = Vec::new();
         let mut slot_map: Vec<(usize, usize)> = Vec::new();
@@ -1077,7 +1191,16 @@ async fn resolve_pending_vectors(ready: &mut ReadyQuery<'_>) -> Result<()> {
             .embed(unique_texts, None, for_query)
             .await
             .map_err(|error| error.at(ready.location))?;
-        let formatted: Vec<String> = vectors.iter().map(|v| vector_text(v)).collect();
+        let formatted: Vec<Value<'static>> = vectors
+            .iter()
+            .map(|v| {
+                if ready.source.entry().driver.is_surrealdb() {
+                    Value::Vector(Some(v.to_vec().into()))
+                } else {
+                    Value::Text(Some(vector_text(v).into()))
+                }
+            })
+            .collect();
 
         for (pending_idx, text_idx) in slot_map {
             let Some(text) = formatted.get(text_idx) else {
@@ -1092,7 +1215,7 @@ async fn resolve_pending_vectors(ready: &mut ReadyQuery<'_>) -> Result<()> {
     if let Ok(params) = &mut ready.params {
         for (item, formatted) in pending.into_iter().zip(resolved) {
             if let (Some(slot), Some(text)) = (params.get_mut(item.index), formatted) {
-                *slot = Value::Text(Some(text.into()));
+                *slot = text;
             }
         }
     }
@@ -1101,7 +1224,16 @@ async fn resolve_pending_vectors(ready: &mut ReadyQuery<'_>) -> Result<()> {
 }
 
 async fn run_query(mut ready: ReadyQuery<'_>, op: QueryOp) -> Result<QueryOutput> {
-    let read = op.is_read();
+    let raw_write = op.is_read() && ready.may_write();
+    let read = op.is_read() && !raw_write;
+    #[cfg(feature = "database-surrealdb")]
+    if ready.source.entry().driver.is_surrealdb()
+        && matches!(op, QueryOp::Update | QueryOp::Returning { .. })
+        && let Some(sql) = super::surrealql::with_output(ready.sql.as_str(), matches!(op, QueryOp::Returning { .. }))
+            .map_err(|e| Error::from(e).returned_at(ready.location))?
+    {
+        ready.sql = super::AssertSqlSafe(sql).into_sql_str();
+    }
     resolve_pending_vectors(&mut ready).await?;
     let (mut info, entry, params) = start(&mut ready, read)?;
     let precision = entry.config.time_precision;
@@ -1116,7 +1248,7 @@ async fn run_query(mut ready: ReadyQuery<'_>, op: QueryOp) -> Result<QueryOutput
         .acquire(read, ready.force_write)
         .await
         .map_err(|error| info.locate(error))?;
-    if op.marks_write_before()
+    if (op.marks_write_before() || raw_write)
         && let Some(state) = &state
     {
         state.mark_modified(true);
@@ -1128,7 +1260,8 @@ async fn run_query(mut ready: ReadyQuery<'_>, op: QueryOp) -> Result<QueryOutput
     drop(session);
 
     let result = match (result, pooled) {
-        (Err(error), Some(connection)) if super::is_lost_connection(&error) => {
+        // Raw SurrealQL may write even through a read-shaped API. A lost response is ambiguous.
+        (Err(error), Some(connection)) if super::is_lost_connection(&error) && !connection.driver().is_surrealdb() => {
             connection.disconnect();
             let (mut session, _) = Source::Connection(connection)
                 .acquire(read, ready.force_write)
@@ -1280,6 +1413,8 @@ impl Drop for Declared {
 /// savepoint command.
 pub(super) fn span(driver: Driver, sql: &str) -> tracing::Span {
     let system = match driver {
+        #[cfg(feature = "database-surrealdb")]
+        Driver::SurrealDb => "surrealdb",
         Driver::Postgres => "postgresql",
         Driver::MariaDb => "mariadb",
         Driver::MySql => "mysql",
@@ -1305,7 +1440,15 @@ pub(super) fn span(driver: Driver, sql: &str) -> tracing::Span {
     if let Some(text) = super::sanitize::sanitize(sql, driver) {
         span.record("db.query.text", text.as_str());
     }
-    if let Some((operation, collection)) = statement_target(sql) {
+    #[cfg(feature = "database-surrealdb")]
+    let target = if driver.is_surrealdb() {
+        super::surrealql::target(sql)
+    } else {
+        statement_target(sql)
+    };
+    #[cfg(not(feature = "database-surrealdb"))]
+    let target = statement_target(sql);
+    if let Some((operation, collection)) = target {
         span.record("db.operation.name", operation.as_str());
         if let Some(collection) = collection {
             let name = format!("{operation} {collection}");

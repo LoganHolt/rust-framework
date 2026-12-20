@@ -138,7 +138,9 @@ impl Connection {
             Enclosing::Outside => Ok(None),
             Enclosing::Joins(frame) => Ok(Joined::from_frame(frame)),
             Enclosing::OtherTask => {
-                let query = sql.map_or_else(|| "this query".to_owned(), |sql| format!("the query `{sql}`"));
+                let query = sql
+                    .filter(|_| !self.driver().is_surrealdb())
+                    .map_or_else(|| "this query".to_owned(), |sql| format!("the query `{sql}`"));
                 Err(crate::error::fail(format!(
                     "database connection `{}` has a transaction open in another task, such as the one that \
                          spawned this task, and {query} can't join it from here; await the work inside the \
@@ -224,7 +226,7 @@ impl Connection {
     /// The transaction commits when the callback returns `Ok`, and rolls back when it returns an
     /// error. Queries on this connection that don't go through `tx` join the transaction while the
     /// callback runs. Inside a transaction already open on this connection, the callback runs in a
-    /// savepoint.
+    /// savepoint. SurrealDB rejects nested transactions because it has no savepoints.
     ///
     /// # Errors
     ///
@@ -326,6 +328,13 @@ impl Connection {
     /// Returns an error when the query fails, or the server returns no version.
     pub async fn server_version(&self) -> Result<String> {
         let sql = match self.driver() {
+            #[cfg(feature = "database-surrealdb")]
+            Driver::SurrealDb => {
+                if let Some(joined) = self.joined(None)? {
+                    return joined.pinned.lock().await?.surreal_version().await;
+                }
+                return self.lease().await?.surreal_version().await;
+            }
             Driver::Sqlite => "SELECT sqlite_version()",
             Driver::Postgres | Driver::MySql | Driver::MariaDb => "SELECT version()",
         };

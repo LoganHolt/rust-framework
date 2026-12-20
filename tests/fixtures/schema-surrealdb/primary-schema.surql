@@ -1,0 +1,3 @@
+-- SurrealDB compatibility 4
+DEFINE TABLE publishers TYPE NORMAL SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD name ON publishers TYPE string PERMISSIONS FULL;

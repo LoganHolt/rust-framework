@@ -7,6 +7,7 @@
     - [Changing a migration that has run](#changing-a-migration-that-has-run)
     - [Running a migration without a transaction](#running-a-migration-without-a-transaction)
     - [Supporting several databases](#supporting-several-databases)
+    - [SurrealDB migrations](#surrealdb-migrations)
 - [Running migrations](#running-migrations)
     - [Creating a missing database](#creating-a-missing-database)
     - [Checking which migrations have run](#checking-which-migrations-have-run)
@@ -65,7 +66,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 
 To see every column type, index, and constraint available on the table blueprint, check out the [Schema Builder](schema.md) guide. Migrations may also execute queries with the same [query API](database.md#raw-queries) as the rest of your application (for example, running `db::query!` to backfill a new column). Because `migrate` runs inside your application context, `config()` and container services are available as well.
 
-When `migrate` accepts `&mut Transaction<'_>`, Laravel wraps both your migration and its entry in the `migrations` table inside a single transaction. On PostgreSQL and SQLite, a failed migration rolls back cleanly without leaving partial schema changes behind, so you can fix the file and re-run `migrate`. Any query executed on the migration's connection automatically participates in the transaction.
+When `migrate` accepts `&mut Transaction<'_>`, Laravel wraps both your migration and its entry in the `migrations` table inside a single transaction. On PostgreSQL, SQLite, and SurrealDB, a failed migration rolls back cleanly without leaving partial schema changes behind, so you can fix the file and re-run `migrate`. Any query executed on the migration's connection automatically participates in the transaction.
 
 MySQL and MariaDB issue an implicit commit whenever a DDL statement like `CREATE TABLE` runs, so a failed migration on those engines can leave earlier statements applied. To avoid half-applied migrations on MySQL and MariaDB, keep each table change in its own migration file.
 
@@ -140,7 +141,7 @@ Each statement commits immediately, and Laravel records the migration once `migr
 <a name="supporting-several-databases"></a>
 ### Supporting several databases
 
-While most applications target a single database engine, packages often ship migrations that need to run on whichever database an application uses. The schema builder translates portable schema definitions for you, whereas raw SQL is sent as written. When a migration requires engine-specific SQL, branch on `tx.driver()`:
+While most applications target a single database engine, packages often ship migrations that need to run on whichever database an application uses. The schema builder translates portable schema definitions for you, whereas raw SQL is sent as written. When a migration requires engine-specific syntax, branch on `tx.driver()`. Include the SurrealDB arm if you enable that driver.
 
 ```rust
 // database/migrations/2026_10_28_090000_index_published_posts.rs
@@ -155,6 +156,9 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         Driver::MySql | Driver::MariaDb => {
             "CREATE INDEX posts_published_at_index ON posts (published_at)"
         }
+        Driver::SurrealDb => {
+            "DEFINE INDEX posts_published_at_index ON TABLE posts FIELDS published_at"
+        }
     };
 
     tx.query(sql).statement().await?;
@@ -162,6 +166,26 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     Ok(())
 }
 ```
+
+<a name="surrealdb-migrations"></a>
+### SurrealDB migrations
+
+Use a WebSocket or embedded [SurrealDB connection](database.md#surrealdb) for migrations. If you manage the schema with [SurrealKit](https://surrealdb.com/docs/operate/schema-migration), you can use the driver without registering Laravel migrations. Choose one owner for each schema object.
+
+A migration that accepts `&mut Transaction<'_>` commits its changes and its migration record together. A migration that accepts `&Connection` can leave changes in place on failure. Make those steps safe to run again. On SurrealDB 4.1, keep a synchronous index build in a separate transaction from writes to the table it indexes. Use [`online()`](schema.md#changing-large-tables) on a connection to build an index concurrently and wait for it to become ready. Coordinate deployments that build indexes on the same server. SurrealDB can report a write conflict even for builds in separate databases. Laravel retries standalone schema changes on a confirmed conflict. Migration callbacks run once.
+
+Use `tx.query` for native definitions such as analyzers, relation tables, events, and views. Specify permissions explicitly on materialized views. On an existing database, plan and test a backfill before requiring a new field. At compatibility level 4, a populated `SCHEMAFULL` table may require an explicit [migration for existing rows](https://surrealdb.com/docs/operate/schema-migration/existing-records). For example, give existing stock entries a source and require future inserts to supply one.
+
+```rust
+tx.query(
+    "DEFINE FIELD source ON TABLE stock_entries TYPE string
+        MIGRATE EXISTING ROWS AS backfill_source USING 'import' FALLBACK 'import'",
+)
+.statement()
+.await?;
+```
+
+Laravel leaves the database's compatibility level unchanged. Check it with `INFO FOR DB` before upgrading an existing store.
 
 <a name="running-migrations"></a>
 ## Running migrations
@@ -177,7 +201,7 @@ laravel migrate
 <a name="creating-a-missing-database"></a>
 ### Creating a missing database
 
-On a new machine, your configuration may point to a database that doesn't exist yet. On PostgreSQL, MySQL, and MariaDB, `migrate` and `migrate:fresh` prompt to create it automatically, or pass `--force` to create it without prompting. The configured database user must have permission to create databases.
+On a new machine, your configuration may point to a database that doesn't exist yet. On PostgreSQL, MySQL, and MariaDB, `migrate` and `migrate:fresh` prompt to create it automatically, or pass `--force` to create it without prompting. The configured database user must have permission to create databases. For SurrealDB, provision the namespace and database before connecting as a database user. Laravel never changes the compatibility level on connect.
 
 SQLite creates the database file itself when the connection URL ends in `?mode=rwc`, as the [database guide](database.md#sqlite) shows.
 
@@ -208,7 +232,7 @@ During local development, you may want to rebuild your database from scratch. Th
 laravel migrate:fresh
 ```
 
-`migrate:fresh` drops all tables in the database, including tables created outside Laravel migrations, so avoid running it against a database shared with another application. On PostgreSQL, it also drops materialized views, foreign tables, functions, procedures, aggregates, custom types (including enums), domains, and sequences in the schemas on your search path while leaving installed extensions (like `citext` or PostGIS) and their objects intact.
+`migrate:fresh` drops all tables in the database, including tables created outside Laravel migrations, so avoid running it against a database shared with another application. On SurrealDB, this includes relation tables and views. It also removes sequences, analyzers, functions, and user-defined types from the selected database. It leaves users, access definitions, and parameters in place. On PostgreSQL, it also drops materialized views, foreign tables, functions, procedures, aggregates, custom types (including enums), domains, and sequences in the schemas on your search path while leaving installed extensions (like `citext` or PostGIS) and their objects intact.
 
 To seed the database immediately after rebuilding it, pass `--seed` to run your [default seeder](seeding.md), or pass `--seeder=posts` to run a specific seeder:
 
@@ -335,7 +359,11 @@ fn main() {
 }
 ```
 
-If no embedded schema file exists for a connection, Laravel reads `database/schema/<connection>-schema.sql` from disk instead.
+If no embedded schema file exists for a connection, Laravel checks the `database/schema` directory on disk.
+
+On SurrealDB, `schema:dump` writes `<connection>-schema.surql` using the SDK. The file contains schema definitions and the migration history. It excludes application rows, database users, access definitions, and parameters. Provision these separately and review functions and events for sensitive literals before committing the file. Restore into an empty database with the same compatibility level. Laravel checks the level recorded in the dump before `migrate:fresh` drops any tables. Use a database backup when you need to preserve data and sequence positions.
+
+Keep only one dump format for each connection name. If a `.surql` file and an SQL dump share the same name, Laravel reports the conflict.
 
 If your application's tests use a different database connection than local development, dump a schema file for that connection too so your tests can build their database from it:
 
@@ -347,9 +375,9 @@ laravel schema:dump --database=testing --prune
 You should commit your schema files to source control so other developers on your team can quickly create your application's initial database structure.
 
 > [!WARNING]
-> Migration squashing supports PostgreSQL, MySQL, MariaDB, and SQLite, and uses the database's command-line client (`pg_dump` and `psql`, `mysqldump` and `mysql`, or `sqlite3`). Install the client on any machine that dumps or loads a schema, including CI and production servers. In-memory SQLite test databases load the schema file directly without the client.
+> On PostgreSQL, MySQL, MariaDB, and SQLite, migration squashing uses the database's command-line client (`pg_dump` and `psql`, `mysqldump` and `mysql`, or `sqlite3`). Install the client on any machine that dumps or loads a schema, including CI and production servers. In-memory SQLite test databases load the schema file directly without the client.
 
 <a name="testing"></a>
 ## Testing
 
-To run your migrations automatically before each test, call [`refresh_database`](testing.md#refreshing-the-database) when building your test application. Laravel caches the migrated schema and re-runs migrations whenever a migration file changes. If you've [squashed your migrations](#squashing-migrations), Laravel loads the schema file first, then runs the migrations that came after it.
+To run your migrations automatically before each test, call [`refresh_database`](testing.md#refreshing-the-database) when building your test application. For SQL databases, Laravel caches the migrated schema and re-runs migrations whenever a migration file changes. SurrealDB refreshes use a new in-memory store for each test. If you've [squashed your migrations](#squashing-migrations), Laravel loads the schema file first, then runs the migrations that came after it.

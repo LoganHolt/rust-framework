@@ -294,7 +294,9 @@ async fn a_locked_aggregate_locks_the_rows_it_reads(app: Application) -> laravel
 }
 
 on_each_database! {
-    a_locked_aggregate_keeps_the_lock_on_derived_queries => "laravel_writes_locked_aggregate",
     upserts_read_the_tables_alias => "laravel_writes_upsert_alias",
+
+    @sql_only
+    a_locked_aggregate_keeps_the_lock_on_derived_queries => "laravel_writes_locked_aggregate",
     a_locked_aggregate_locks_the_rows_it_reads => "laravel_writes_locked_aggregate_rows",
 }

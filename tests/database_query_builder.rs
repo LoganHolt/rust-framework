@@ -1108,6 +1108,8 @@ async fn custom_column_types() -> laravel::Result<()> {
 async fn create_tables() -> laravel::Result<()> {
     let connection = db::default_connection()?;
     let (id, json, timestamp) = match connection.driver() {
+        #[cfg(feature = "database-surrealdb")]
+        Driver::SurrealDb => unreachable!("this fixture exercises SQL syntax"),
         Driver::Postgres => ("BIGSERIAL PRIMARY KEY", "JSONB", "TIMESTAMP(0) WITHOUT TIME ZONE"),
         Driver::MySql | Driver::MariaDb => ("BIGINT AUTO_INCREMENT PRIMARY KEY", "JSON", "TIMESTAMP"),
         Driver::Sqlite => ("INTEGER PRIMARY KEY AUTOINCREMENT", "TEXT", "DATETIME"),
@@ -1458,12 +1460,23 @@ async fn dates_against_the_clock(app: &Application) -> laravel::Result<()> {
 
 /// NULL is distinct from every value but not from NULL, where `ne` and `eq` match no NULL row.
 async fn null_safe_comparisons() -> laravel::Result<()> {
-    db::query!("CREATE TEMPORARY TABLE qb_pairs (id BIGINT NOT NULL, a BIGINT NULL, b BIGINT NULL)")
-        .statement()
-        .await?;
-    db::query!("INSERT INTO qb_pairs (id, a, b) VALUES (1, 1, 1), (2, 1, 2), (3, 1, NULL), (4, NULL, NULL)")
-        .statement()
-        .await?;
+    if db::default_connection()?.driver().is_surrealdb() {
+        db::table("qb_pairs")
+            .insert([
+                values! { id: 1, a: Some(1), b: Some(1) },
+                values! { id: 2, a: Some(1), b: Some(2) },
+                values! { id: 3, a: Some(1), b: None::<i64> },
+                values! { id: 4, a: None::<i64>, b: None::<i64> },
+            ])
+            .await?;
+    } else {
+        db::query!("CREATE TEMPORARY TABLE qb_pairs (id BIGINT NOT NULL, a BIGINT NULL, b BIGINT NULL)")
+            .statement()
+            .await?;
+        db::query!("INSERT INTO qb_pairs (id, a, b) VALUES (1, 1, 1), (2, 1, 2), (3, 1, NULL), (4, NULL, NULL)")
+            .statement()
+            .await?;
+    }
     let ids = |condition: db::Condition| {
         db::table("qb_pairs")
             .filter(condition)
@@ -1475,6 +1488,10 @@ async fn null_safe_comparisons() -> laravel::Result<()> {
     assert_eq!(ids(!col("a").is_distinct_from(col("b"))).await?, [1, 4]);
     assert_eq!(ids(col("b").is_distinct_from(2_i64)).await?, [1, 3, 4]);
     assert_eq!(ids(col("b").ne(2_i64)).await?, [1]);
+    assert_eq!(ids(!col("b").eq(2_i64)).await?, [1]);
+    assert_eq!(ids(!(col("b").gt(1) | col("a").eq(9))).await?, [1]);
+    assert_eq!(ids(col("a").eq(col("b"))).await?, [1]);
+    assert_eq!(ids(!col("b").between(2, 3)).await?, [1]);
     assert_eq!(ids(!col("b").is_distinct_from(None::<i64>)).await?, [3, 4]);
 
     Ok(())
@@ -2019,6 +2036,75 @@ async fn transactions_and_truncation() -> laravel::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "database-surrealdb")]
+async fn optional_fields_on_surrealdb(config: ConnectionConfig) -> laravel::Result<()> {
+    let app = app(config);
+    app.scope(async || {
+        let db = db::default_connection()?;
+        db.schema()
+            .create("qb_events", |table| {
+                table.id();
+                table.string("name");
+                table.timestamp("starts_at").nullable();
+                table.date("due_on").nullable();
+            })
+            .await?;
+        db.schema()
+            .create("qb_codes", |table| {
+                table.id();
+                table.string("code");
+            })
+            .await?;
+        db.schema()
+            .create("qb_users", |table| {
+                table.id();
+                table.string("name");
+                table.string("email");
+                table.json("options").nullable();
+            })
+            .await?;
+        case_sensitive_matches().await?;
+        null_safe_comparisons().await?;
+        dates_against_the_clock(&app).await?;
+        let events = db::table("qb_events");
+        assert_eq!(events.min::<String>("name").await?.as_deref(), Some("now"));
+        assert_eq!(events.max::<String>("name").await?.as_deref(), Some("yesterday"));
+        assert_eq!(
+            events.min::<jiff::Timestamp>("starts_at").await?,
+            Some("2026-11-14T23:59:59Z".parse()?)
+        );
+        assert_eq!(
+            events.max::<jiff::Timestamp>("starts_at").await?,
+            Some("2026-11-16T00:00:00Z".parse()?)
+        );
+        json_checks().await?;
+        let key = "weird.key['quoted']";
+        let options = json!({ (key): [{ "tags": ["rust", "web"], "other": false }] });
+        db::table("qb_users")
+            .insert(values! { name: "Test", email: "j@example.test", options: options })
+            .await?;
+        let condition = col("options").json_contains(json!({ (key): [{ "tags": ["rust"] }] }));
+        let query = db::table("qb_users").filter(condition);
+        assert!(!query.to_sql()?.text().contains(key));
+        assert_eq!(query.count().await?, 1);
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test]
+async fn optional_fields_in_surrealdb_memory() -> laravel::Result<()> {
+    optional_fields_on_surrealdb(definition("surreal+mem://test/builder")).await
+}
+
+#[cfg(feature = "database-surrealdb")]
+#[tokio::test]
+#[ignore = "requires a disposable 4.1 server in LARAVEL_TEST_SURREALDB_URL"]
+async fn optional_fields_in_surrealdb_server() -> laravel::Result<()> {
+    optional_fields_on_surrealdb(crate::support::surreal_database("builder")?).await
+}
+
 #[tokio::test]
 async fn query_builder_runs_on_sqlite() -> laravel::Result<()> {
     execution_contract(definition("sqlite::memory:")).await
@@ -2242,6 +2328,8 @@ async fn full_text_search() -> laravel::Result<()> {
     let connection = db::default_connection()?;
     connection.query("DROP TABLE IF EXISTS qb_articles").statement().await?;
     let create = match connection.driver() {
+        #[cfg(feature = "database-surrealdb")]
+        Driver::SurrealDb => unreachable!("this fixture exercises SQL syntax"),
         Driver::Postgres => "CREATE TABLE qb_articles (id BIGSERIAL PRIMARY KEY, title TEXT NOT NULL, body TEXT)",
         Driver::MySql | Driver::MariaDb => {
             "CREATE TABLE qb_articles (id BIGINT AUTO_INCREMENT PRIMARY KEY, title VARCHAR(255) NOT NULL, body TEXT, FULLTEXT (title, body)) ENGINE = InnoDB"

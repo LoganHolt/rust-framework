@@ -56,7 +56,7 @@
 //! | --- | --- |
 //! | `inertia` (default) | [Inertia](https://inertiajs.com) pages, in `laravel::inertia` |
 //! | `minijinja` (default) | `.html` views in Jinja's syntax, rendered by MiniJinja |
-//! | `database-sqlite`, `database-postgres`, `database-mysql` | Database connections for each driver, in `laravel::db`, and models in `laravel::model` |
+//! | `database-sqlite`, `database-postgres`, `database-mysql`, `database-surrealdb` | Database connections for each driver, in `laravel::db`, and models in `laravel::model` |
 //! | `redis` | Redis connections, in `laravel::redis`, and the `redis` cache store, session driver, and queue driver |
 //! | `s3` | S3-compatible file storage |
 //! | `sqs` | The `sqs` and `cloud` queue drivers |
@@ -77,10 +77,13 @@ extern crate self as laravel;
     not(any(
         feature = "database-sqlite",
         feature = "database-postgres",
+        feature = "database-surrealdb",
         feature = "database-mysql"
     ))
 ))]
-compile_error!("enable a database driver feature: `database-sqlite`, `database-postgres` or `database-mysql`");
+compile_error!(
+    "enable a database driver feature: `database-sqlite`, `database-postgres`, `database-mysql` or `database-surrealdb`"
+);
 
 #[cfg(feature = "ai")]
 pub mod ai;

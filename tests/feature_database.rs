@@ -11,7 +11,11 @@ use laravel::http::Json;
 use laravel::testing::{InteractsWithDatabase, MakesConsoleRequests, MakesHttpRequests};
 use serde_json::json;
 
-#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+#[cfg(any(
+    feature = "database-postgres",
+    feature = "database-mysql",
+    feature = "database-surrealdb"
+))]
 use crate::feature::ticket;
 use crate::feature::{ButtonColor, Customer, Member, configure, customer, new_api, purchase_button, resolutions};
 
@@ -49,7 +53,30 @@ async fn values_are_rows_of_json_keyed_by_name_and_scope() -> laravel::Result<()
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_keeps_values_in_the_table() -> laravel::Result<()> {
-    let app = app_on(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
+    concurrent_resolutions(app_on(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?)).await
+}
+
+#[cfg(feature = "database-surrealdb")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires LARAVEL_TEST_SURREALDB_URL pointing to a disposable root instance"]
+async fn surrealdb_server_keeps_the_first_concurrent_resolution() -> laravel::Result<()> {
+    let url = crate::support::surreal_url("features")?;
+    let app = configure()
+        .with_envs([("FEATURE_STORE", "database"), ("DATABASE_URL", url.as_str())])
+        .with_migrations(features())
+        .create();
+    crate::support::surreal_fixture(app.scope(db::migrate)).await?;
+    concurrent_resolutions(app).await
+}
+
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn surrealdb_keeps_the_first_concurrent_resolution() -> laravel::Result<()> {
+    concurrent_resolutions(app_on("surreal+mem://test/features")).await
+}
+
+#[cfg(any(feature = "database-postgres", feature = "database-surrealdb"))]
+async fn concurrent_resolutions(app: Application) -> laravel::Result<()> {
     rows_contract(&app).await?;
 
     let checks = (1..=4).map(|_| app.scope(async || Member { id: 5 }.features().value(ticket).await));

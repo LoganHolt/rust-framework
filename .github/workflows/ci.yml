@@ -52,6 +52,12 @@ jobs:
       - name: Check with --no-default-features
         run: cargo check --no-default-features --all-targets
 
+      - name: Check the remote SurrealDB driver without an embedded engine
+        run: cargo check --no-default-features --features database-surrealdb
+
+      - name: Test SurrealDB without a SQL driver
+        run: cargo test --no-default-features --features database-surrealdb-mem --test database
+
   unit-and-doctests:
     name: Unit & doctests
     runs-on: ubuntu-latest
@@ -121,6 +127,17 @@ jobs:
           shared-key: all-features-root
           cache-on-failure: true
 
+      - &start-surrealdb
+        name: Start SurrealDB
+        run: |
+          SURREAL_PASS="$(openssl rand -hex 24)"
+          export SURREAL_PASS
+          echo "::add-mask::$SURREAL_PASS"
+          echo "LARAVEL_TEST_SURREALDB_URL=surreal://root:$SURREAL_PASS@127.0.0.1:8000/testing/laravel" >> "$GITHUB_ENV"
+          docker run -d -p 127.0.0.1:8000:8000 -e SURREAL_USER=root -e SURREAL_PASS \
+            surrealdb/surrealdb:v4.1.2 start --bind 0.0.0.0:8000 mem://
+          timeout 60 sh -c 'until curl -sf http://127.0.0.1:8000/health; do sleep 1; done'
+
       - name: Test core, validation, and standalone suites
         run: |
           cargo test --all-features \
@@ -142,7 +159,9 @@ jobs:
         run: cargo test --all-features --test testing_attribute
 
       - name: Test AI suite
-        run: cargo test --all-features --test ai
+        run: |
+          cargo test --all-features --test ai
+          cargo test --all-features --test ai -- surrealdb_server_ --ignored
 
   test-database:
     name: Tests (Database)
@@ -202,6 +221,8 @@ jobs:
         with:
           shared-key: all-features-root
           cache-on-failure: true
+
+      - *start-surrealdb
 
       - name: Test database suite
         run: |
@@ -268,6 +289,8 @@ jobs:
       - name: Wait for MinIO
         run: timeout 60 sh -c 'until curl -sf http://127.0.0.1:9000/minio/health/live; do sleep 1; done'
 
+      - *start-surrealdb
+
       - name: Test HTTP suite
         run: |
           cargo test --all-features --test http -- --include-ignored \
@@ -328,6 +351,8 @@ jobs:
         with:
           shared-key: all-features-root
           cache-on-failure: true
+
+      - *start-surrealdb
 
       - name: Test queue suite
         run: |

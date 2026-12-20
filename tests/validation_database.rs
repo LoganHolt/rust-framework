@@ -39,7 +39,11 @@ impl UserProvider for Users {
     type User = User;
 
     async fn find(&self, id: &i64) -> laravel::Result<Option<User>> {
-        db::query!("SELECT id FROM users WHERE id = {id}").select_one_as().await
+        db::table("users")
+            .select(["id"])
+            .filter(col("id").eq(*id))
+            .first()
+            .await
     }
 
     async fn find_for_login(&self, _: &str) -> laravel::Result<Option<User>> {
@@ -304,6 +308,18 @@ fn application(connection: ConnectionConfig) -> Application {
 async fn seed(app: &Application) -> laravel::Result<()> {
     app.scope(async || {
         let connection = db::default_connection()?;
+        if connection.driver().is_surrealdb() {
+            connection.query(
+                "CREATE projects:1 SET code = 'WEB'; CREATE projects:2 SET code = 'API';
+                 CREATE labels:10 SET project_id = 1; CREATE labels:11 SET project_id = 1; CREATE labels:20 SET project_id = 2;
+                 CREATE users:1 SET email = 'taylor@example.com', team_id = 2;
+                 CREATE users:2 SET email = 'jess@example.com', team_id = 3;
+                 CREATE teams:2 SET name = 'Laravel', slug = 'laravel';
+                 CREATE teams:3 SET name = 'Classic', slug = 'classic', archived_at = '2026-01-01';
+                 CREATE tags:1; CREATE tags:3"
+            ).statement().await?;
+            return Ok(());
+        }
         for sql in [
             "DROP TABLE IF EXISTS users",
             "DROP TABLE IF EXISTS teams",
@@ -504,6 +520,19 @@ async fn check_database_rules(app: Application) -> laravel::Result<()> {
     );
 
     Ok(())
+}
+
+#[cfg(feature = "database-surrealdb")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_SURREALDB_URL pointing to a disposable root instance"]
+async fn surrealdb_server_validates_native_ids_and_ignored_rows() -> laravel::Result<()> {
+    check_database_rules(application(crate::support::surreal_database("validation")?)).await
+}
+
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test]
+async fn surrealdb_validates_native_ids_filters_and_ignored_rows() -> laravel::Result<()> {
+    check_database_rules(application(ConnectionConfig::new("surreal+mem://test/validation"))).await
 }
 
 #[tokio::test]

@@ -768,18 +768,22 @@ impl<M> FoundOrCreated<M> {
 /// that `query` finds on the writer connection instead.
 async fn insert_or_first<M: Model>(create: CreateBuilder<M>, query: Builder<M>) -> Result<FoundOrCreated<M>> {
     let connection = create.connection()?;
-    // A failed statement aborts a PostgreSQL transaction, so inside one the insert gets a savepoint...
-    let created = if connection.in_transaction() {
-        connection.transaction(async move |_| create.await).await
+    // A failed insert can abort the transaction. On SurrealDB there is no
+    // savepoint and the current snapshot cannot see a concurrent winner.
+    let nested = connection.in_transaction();
+    let surreal = connection.driver().is_surrealdb();
+    let created = if nested {
+        connection.atomic_write(create.into_future()).await
     } else {
         create.await
     };
     match created {
         Ok(model) => Ok(FoundOrCreated::Created(model)),
-        Err(error) if crate::db::is_unique_violation(&error) => {
+        Err(error) if !(nested && surreal) && crate::db::is_unique_violation(&error) => {
             // A MySQL transaction reads from its snapshot, which predates the row that won the...
             // race, so a locking read sees the latest committed row...
-            let existing = query.shared_lock().first().await?;
+            let query = if surreal { query } else { query.shared_lock() };
+            let existing = query.first().await?;
             existing.map(FoundOrCreated::Found).ok_or(error)
         }
         Err(error) => Err(error),
@@ -855,7 +859,7 @@ where
     }
     let connection = table.on.connection()?;
     connection
-        .transaction(async move |_| {
+        .atomic_write(async move {
             let mut written = 0;
             for run in runs {
                 written += write(&table, run).await?;

@@ -20,6 +20,7 @@ doc = false
 database = ["laravel_core/database"]
 database-mysql = ["database", "laravel_core/database-mysql"]
 database-postgres = ["database", "laravel_core/database-postgres"]
+database-surrealdb = ["database", "laravel_core/database-surrealdb"]
 database-sqlite = ["database", "laravel_core/database-sqlite"]
 redis = ["dep:redis", "laravel_redis/redis"]
 

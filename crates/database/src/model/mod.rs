@@ -321,6 +321,15 @@ impl ModelKey for crate::str::Ulid {
     }
 }
 
+#[cfg(feature = "database-surrealdb")]
+impl ModelKey for crate::db::RecordId {
+    const AGGREGATES: bool = false;
+
+    fn source() -> KeySource<Self> {
+        KeySource::Input
+    }
+}
+
 impl ModelKey for String {
     fn source() -> KeySource<Self> {
         KeySource::Input

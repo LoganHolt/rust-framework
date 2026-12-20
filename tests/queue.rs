@@ -540,6 +540,7 @@ pub(crate) mod database {
     pub(crate) async fn application(url: impl Into<String>) -> Application {
         let url = url.into();
         let app = configure("database")
+            .with_migrations(crate::framework())
             .with_config(move |config, _| {
                 let mut connection = ConnectionConfig::new(url);
                 connection.max_connections = 1;
@@ -551,8 +552,15 @@ pub(crate) mod database {
             .create();
         app.scope(async || {
             let connection = db::default_connection()?;
+            if connection.driver().is_surrealdb() {
+                return db::migrate().await.map(drop);
+            }
             connection.query("DROP TABLE IF EXISTS jobs").statement().await?;
-            connection.query(create_table(connection.driver())).statement().await
+            connection
+                .query(create_table(connection.driver()))
+                .statement()
+                .await
+                .map(drop)
         })
         .await
         .unwrap();
@@ -571,7 +579,7 @@ pub(crate) mod database {
 
     async fn rows(connection: &Connection) -> Vec<Row> {
         connection
-            .query("SELECT queue, payload, attempts, reserved_at, available_at, created_at FROM jobs ORDER BY id")
+            .query("SELECT queue, payload, attempts, reserved_at, available_at, created_at, id FROM jobs ORDER BY id")
             .select_as()
             .await
             .unwrap()
@@ -649,7 +657,13 @@ pub(crate) mod database {
                 let during = connection
                     .transaction(async |tx| {
                         ProcessPodcast::new(1).dispatch().await?;
-                        tx.query("SELECT COUNT(*) FROM jobs").scalar::<i64>().await
+                        tx.query(if tx.driver().is_surrealdb() {
+                            "RETURN count((SELECT id FROM jobs))"
+                        } else {
+                            "SELECT COUNT(*) FROM jobs"
+                        })
+                        .scalar::<i64>()
+                        .await
                     })
                     .await
                     .unwrap();
@@ -682,7 +696,14 @@ pub(crate) mod database {
                 let (ids, during) = connection
                     .transaction(async |tx| {
                         let ids = queue::bulk((ProcessPodcast::new(1), Ping, ProcessPodcast::new(2), Ping)).await?;
-                        let during = tx.query("SELECT COUNT(*) FROM jobs").scalar::<i64>().await?;
+                        let during = tx
+                            .query(if tx.driver().is_surrealdb() {
+                                "RETURN count((SELECT id FROM jobs))"
+                            } else {
+                                "SELECT COUNT(*) FROM jobs"
+                            })
+                            .scalar::<i64>()
+                            .await?;
                         Ok::<_, laravel::Error>((ids, during))
                     })
                     .await

@@ -18,6 +18,12 @@ use crate::error::Result;
 /// How many jobs one `INSERT` adds at most, which keeps its bound values under every database's limit.
 const BULK_ROWS: usize = 500;
 
+// Workers can all read the same head job or batch counters before any
+// of them commits. Only retry an aborted snapshot, never the job itself.
+pub(crate) fn transaction_attempts(connection: &Connection) -> u32 {
+    if connection.driver().is_surrealdb() { 16 } else { 1 }
+}
+
 pub(crate) struct Jobs {
     database: Arc<DatabaseManager>,
     connection: Option<String>,
@@ -150,10 +156,47 @@ impl Table {
 
     async fn reserve(&self, connection: &Connection, queue: &str) -> Result<Option<Reserved>> {
         let now = system_timestamp();
-        match connection.driver() {
-            DatabaseDriver::Postgres | DatabaseDriver::Sqlite => self.reserve_returning(queue, now).await,
-            DatabaseDriver::MySql | DatabaseDriver::MariaDb => self.reserve_locked(connection, queue, now).await,
+        let driver = connection.driver();
+        if driver.is_surrealdb() {
+            self.reserve_surreal(connection, queue, now).await
+        } else if matches!(driver, DatabaseDriver::MySql | DatabaseDriver::MariaDb) {
+            self.reserve_locked(connection, queue, now).await
+        } else {
+            self.reserve_returning(queue, now).await
         }
+    }
+
+    // SurrealQL has no SKIP LOCKED. Recheck the candidate and its attempt
+    // number during the write. A conflict retries the entire snapshot.
+    async fn reserve_surreal(&self, connection: &Connection, queue: &str, now: Timestamp) -> Result<Option<Reserved>> {
+        connection
+            .transaction_with_attempts(transaction_attempts(connection), async |_| {
+                let row: Option<(i64, String, String, i64)> = self
+                    .0
+                    .clone()
+                    .use_write_connection()
+                    .select(["id", "queue", "payload", "attempts"])
+                    .filter(col("queue").eq(queue) & available(now))
+                    .order_by("id")
+                    .first()
+                    .await?;
+                let Some((id, queue, payload, attempts)) = row else {
+                    return Ok(None);
+                };
+                let claimed = self
+                    .attempt(id, attempts)
+                    .filter(col("queue").eq(&queue) & available(now))
+                    .update(values! { attempts: col("attempts") + 1, reserved_at: now })
+                    .await?;
+                Ok((claimed == 1).then(|| Reserved {
+                    table: self.clone(),
+                    id,
+                    queue,
+                    payload,
+                    attempts: count(attempts + 1),
+                }))
+            })
+            .await
     }
 
     async fn reserve_returning(&self, queue: &str, now: Timestamp) -> Result<Option<Reserved>> {

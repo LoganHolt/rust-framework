@@ -82,6 +82,8 @@ tx.schema()
 <a name="changing-tables"></a>
 ### Changing tables
 
+On [SurrealDB](database.md#surrealdb), Laravel creates `SCHEMAFULL` tables with `PERMISSIONS NONE`. Set the permissions your record users need in a migration. `table.id()` uses a sequence, nullable fields accept `NONE`, and JSON fields accept flexible objects, arrays, scalars, and `NULL`. The schema builder supports adding and dropping fields and indexes. Use native migrations for field type changes and table renames, including any backfill for existing records.
+
 To modify an existing table, call `alter` with the table name and a `Blueprint` closure. Defining columns inside `alter` adds them to the table, while methods such as `rename_column` and `drop_column` modify existing columns:
 
 ```rust
@@ -203,10 +205,10 @@ tx.schema()
 | `.stored_as(expr)`, `.virtual_as(expr)` | Defines a [generated column](#generated-columns) |
 | `.unsigned()` | Makes an integer unsigned on MySQL and MariaDB |
 | `.auto_increment()` | Makes an integer auto-incrementing, which also makes it the primary key |
-| `.starting_value(1000)` | Sets the first value of an auto-incrementing column on PostgreSQL, MySQL, and MariaDB |
+| `.starting_value(1000)` | Sets the first value of an auto-incrementing column on PostgreSQL, MySQL, MariaDB, and SurrealDB |
 | `.length(n)` | Sets the length of a `string`, `char`, or `binary` column |
 | `.precision(n)` | Sets the fractional digits of seconds for a time column (overriding the connection's [time precision](database.md#time-precision)), or sets the bits of a float |
-| `.comment(text)` | Adds a comment on PostgreSQL, MySQL, and MariaDB |
+| `.comment(text)` | Adds a comment on PostgreSQL, MySQL, MariaDB, and SurrealDB |
 | `.charset(name)`, `.collation(name)` | Sets a text column's character set on MySQL and MariaDB, or its collation |
 | `.after(column)`, `.first()` | Places a new column on MySQL and MariaDB |
 | `.invisible()` | Leaves the column out of `select *` on MySQL and MariaDB |
@@ -332,7 +334,7 @@ tx.schema()
 | `primary(columns)` | The primary key |
 | `unique(columns)` | A unique index |
 | `index(columns)` | An index |
-| `full_text(columns)` | A full-text index for [`db::search`](queries.md#full-text-search), on PostgreSQL, MySQL, and MariaDB |
+| `full_text(columns)` | A full-text index for [`db::search`](queries.md#full-text-search), on PostgreSQL, MySQL, MariaDB, and SurrealDB |
 | `spatial_index(columns)` | A spatial index, except on SQLite |
 | `vector_index(column)` | Cosine-distance index for [vector columns](#vector-columns) |
 
@@ -369,6 +371,17 @@ Alongside `drop_index` and `drop_unique`, the blueprint provides `drop_full_text
 
 <a name="foreign-keys"></a>
 ## Foreign keys
+
+On SurrealDB, `table.record("author", "authors").nullable()` stores a typed link to the `authors` table. A link can point to a missing record, so the schema builder rejects SQL foreign keys on this driver. Check target existence in the transaction that writes the link. Use a [native migration](migrations.md) to specify `REFERENCE ON DELETE` behavior.
+
+To connect two existing records and store attributes on the connection, create a relation table. SurrealDB supplies the `in` and `out` fields and checks that both endpoints exist when you [save a relation](database.md#surrealdb-relations).
+
+```rust
+tx.schema().create("reviews", |table| {
+    table.relation("readers", "books");
+    table.integer("stars");
+}).await?;
+```
 
 Foreign key constraints enforce referential integrity across tables. Calling `constrained` infers the referenced table from the column name, so `user_id` automatically references `id` on `users`:
 
@@ -447,7 +460,7 @@ To remove an existing check constraint, call `table.drop_check("products_price_c
 <a name="vector-columns"></a>
 ## Vector columns
 
-Vector columns store fixed-length embeddings for [vector similarity](queries.md#vector-similarity) queries. They are supported on PostgreSQL (with the `pgvector` extension) and MariaDB 11.7 or later. On PostgreSQL, install `pgvector` on the server, then call `ensure_vector_extension` to enable it for your database. MariaDB has built-in vector support, so skip that call:
+Vector columns store fixed-length embeddings for [vector similarity](queries.md#vector-similarity) queries. They are supported on PostgreSQL (with the `pgvector` extension), MariaDB 11.7 or later, and SurrealDB. On SurrealDB, declare the field and its vector index together. Laravel uses a fixed-length array of `f32` values and an HNSW index with cosine distance. To use DiskANN, define the field with `table.vector("embedding", 3)` and the index with `table.vector_index("embedding").algorithm("diskann")`. On PostgreSQL, install `pgvector` on the server, then call `ensure_vector_extension` to enable it for your database. MariaDB has built-in vector support, so skip that call:
 
 ```rust
 use laravel::db::Driver;
@@ -474,7 +487,7 @@ Chaining `.index()` directly on a `vector` column automatically creates a cosine
 
 A change that completes instantly on a new table can block a busy production table for minutes if the database rewrites rows or locks writes. Each database engine provides specific options to keep tables available during alterations.
 
-On PostgreSQL, creating an index normally blocks writes to the table until the index finishes building. Chain `.online()` to emit `CREATE INDEX CONCURRENTLY` so writes can continue. Because PostgreSQL does not allow concurrent index creation inside a transaction, place it in a [non-transactional migration](migrations.md#running-a-migration-without-a-transaction) that accepts `&Connection`. Other databases ignore `.online()`:
+On PostgreSQL and SurrealDB, chain `.online()` to build the index while writes continue. Place the change in a [non-transactional migration](migrations.md#running-a-migration-without-a-transaction) that accepts `&Connection`. MySQL, MariaDB, and SQLite ignore `.online()`.
 
 ```rust
 use laravel::db::Connection;
@@ -487,6 +500,8 @@ pub async fn migrate(db: &Connection) -> laravel::Result<()> {
         .await
 }
 ```
+
+PostgreSQL uses `CREATE INDEX CONCURRENTLY`. SurrealDB schedules the index build at commit. Laravel checks [the build status](https://surrealdb.com/docs/reference/query-language/statements/info) on the writer for up to five minutes. A failed build or a timeout leaves the definition in place. Inspect it with `INFO FOR INDEX`, correct conflicting rows, and use `REBUILD INDEX` or remove the index before retrying a migration.
 
 On MySQL and MariaDB, chaining `.instant()` adds, modifies, or drops a column by updating only table metadata without copying rows. Chaining `.lock(..)` on a column, index, or foreign key caps the locking level allowed for the statement: `Lock::None` permits concurrent reads and writes, while `Lock::Shared` permits concurrent reads. If the database cannot perform the operation under those constraints, the statement fails instead of copying or locking the table. Other databases ignore both options:
 
@@ -522,7 +537,9 @@ if tx.schema().has_column("users", "email").await? {
 | `has_column(table, column)`, `has_columns(table, columns)` | Whether the table has the given column, or all of the given columns |
 | `has_index(table, index)`, `has_unique(table, index)` | Whether the table has an index or unique index with that name or on those columns |
 | `has_view(view)` | Whether the view exists |
-| `tables()`, `views()`, `types()` | The database's tables, views, and PostgreSQL types |
+| `tables()`, `views()`, `types()` | Tables and views, and user-defined types on PostgreSQL and SurrealDB |
 | `columns(table)`, `indexes(table)`, `foreign_keys(table)` | The table's columns, indexes, and foreign keys |
 
-Column type names and default expressions are returned in each database engine's native format, so they vary across PostgreSQL, MySQL, MariaDB, and SQLite.
+On SurrealDB, inspect `table.relation` to distinguish a relation table from a regular table. A field's `type_name` describes the records it may link to, and `reference_on_delete` reports actions such as `CASCADE` and `UNSET`. These links don't enforce the existence of the target when inserted, so `foreign_keys` returns an empty list.
+
+Column type names and default expressions are returned in each database engine's native format, so they vary across PostgreSQL, MySQL, MariaDB, SQLite, and SurrealDB.

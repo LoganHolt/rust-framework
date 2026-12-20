@@ -215,11 +215,15 @@ impl MigrateOptions {
             if !create_missing_database(manager, &migrator, self.force, console).await? {
                 return Ok(1);
             }
+            let dump = self.schema.dump(dumps, migrator.connection.name())?;
             if fresh {
+                if let Some(dump) = &dump {
+                    schema_dump::validate(&migrator.connection, dump).await?;
+                }
                 console.step("Dropping all tables...");
                 drop_all(&migrator.connection).await?;
             }
-            migrate(&migrator, &self.schema, dumps, console).await?;
+            migrate(&migrator, &self.schema, dump.as_ref(), console).await?;
             if let Some(seeder) = seeder {
                 return seed::seed(seeder, console).await;
             }
@@ -387,6 +391,7 @@ impl Dump {
         let base_path = &crate::config().app.base_path;
         let shown = match &self.path {
             Some(path) => path.clone(),
+            None if connection.driver().is_surrealdb() => format!("database/schema/{}-schema.surql", connection.name()),
             None => format!("database/schema/{}-schema.sql", connection.name()),
         };
         schema_dump::dump(&connection, &base_path.join(&shown), !self.without_migration_data).await?;
@@ -475,15 +480,15 @@ async fn create_missing_database(_: &DatabaseManager, _: &Migrator<'_>, _: bool,
 async fn migrate(
     migrator: &Migrator<'_>,
     schema: &SchemaOptions,
-    dumps: &SchemaDumps,
+    dump: Option<&SchemaFile>,
     console: &mut Console,
 ) -> Result<()> {
-    if let Some(dump) = schema.dump(dumps, migrator.connection.name())?
+    if let Some(dump) = dump
         && !migrator.has_run().await?
     {
         let path = dump.display_path(&crate::config().app.base_path);
         console.step(format!("Loading schema dump `{path}`..."));
-        migrator.load_schema(&dump).await?;
+        migrator.load_schema(dump).await?;
     }
     if schema.schema_only {
         return Ok(());

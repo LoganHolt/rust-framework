@@ -561,7 +561,7 @@ impl QueueManager {
         match &self.config.failed {
             FailedJobs::Database(_) => Err(crate::error::fail(
                 "failed jobs are kept in a database table, which needs a database driver feature: \
-                 `database-sqlite`, `database-postgres` or `database-mysql`; to discard them, set \
+                 `database-sqlite`, `database-postgres`, `database-mysql` or `database-surrealdb`; to discard them, set \
                  `config.queue.failed` to `FailedJobs::Discard`",
             )),
             FailedJobs::Discard => Ok(None),
@@ -583,7 +583,7 @@ async fn built_in(services: Container, definition: ConnectionDefinition) -> Resu
         )))),
         #[cfg(not(feature = "database"))]
         ConnectionConfig::Database(_) => Err(crate::error::fail(
-            "the database queue needs a database driver feature: `database-sqlite`, `database-postgres` or `database-mysql`",
+            "the database queue needs a database driver feature: `database-sqlite`, `database-postgres`, `database-mysql` or `database-surrealdb`",
         )),
         #[cfg(feature = "redis")]
         ConnectionConfig::Redis(config) => {

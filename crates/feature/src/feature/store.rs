@@ -13,7 +13,7 @@ use super::ScopeKey;
 use crate::config::features::Store as StoreKind;
 use crate::container::{Bindings, Container};
 #[cfg(feature = "database")]
-use crate::db::{col, values};
+use crate::db::{BuilderInternals as _, col, values};
 use crate::error::Result;
 
 /// Stored values, by feature name and scope.
@@ -353,7 +353,7 @@ impl DriversInternals for Drivers {
         let Some(factory) = self.factories.remove(&name.to_ascii_lowercase()) else {
             return Err(crate::Error::msg(match name {
                 "database" => "the `database` feature store needs a database driver feature: `database-sqlite`, \
-                               `database-postgres` or `database-mysql`"
+                               `database-postgres`, `database-mysql` or `database-surrealdb`"
                     .to_owned(),
                 "array" => "the feature store `array` isn't registered: the in-memory store is `memory`".to_owned(),
                 name => format!("the feature store `{name}` isn't registered"),
@@ -474,12 +474,15 @@ impl FeatureStore for DatabaseStore {
             }
 
             // A locking read sees the row that won even when it's newer than this transaction's snapshot...
-            let earlier: Option<String> = self
+            let lookup = self
                 .rows()
-                .filter(col("name").eq(feature) & col("scope").eq(scope.as_str()))
-                .shared_lock()
-                .value("value")
-                .await?;
+                .filter(col("name").eq(feature) & col("scope").eq(scope.as_str()));
+            let lookup = if lookup.driver()?.is_surrealdb() {
+                lookup.lock_for_update()
+            } else {
+                lookup.shared_lock()
+            };
+            let earlier: Option<String> = lookup.value("value").await?;
             if earlier.is_some() {
                 return Ok(earlier);
             }

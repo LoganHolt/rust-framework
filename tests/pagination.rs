@@ -718,6 +718,19 @@ async fn borrowed_cursor_inputs_fetch_the_same_page() -> laravel::Result<()> {
         .await
 }
 
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test]
+async fn cursor_pages_follow_the_ordering_both_ways_on_surrealdb() -> laravel::Result<()> {
+    cursor_contract(cursor_app(ConnectionConfig::new("surreal+mem://test/articles"))).await
+}
+
+#[cfg(feature = "database-surrealdb")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_SURREALDB_URL pointing to a disposable root instance"]
+async fn cursor_pages_follow_the_ordering_both_ways_on_surrealdb_server() -> laravel::Result<()> {
+    cursor_contract(cursor_app(crate::support::surreal_database("articles")?)).await
+}
+
 #[tokio::test]
 async fn cursor_pages_follow_the_ordering_both_ways_on_sqlite() -> laravel::Result<()> {
     let mut connection = ConnectionConfig::new("sqlite::memory:");

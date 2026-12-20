@@ -4,7 +4,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::LitStr;
 
-/// Embed each `<connection>-schema.sql` and `<connection>-schema.dump` file in the directory. A
+/// Embed each `<connection>-schema.sql`, `<connection>-schema.surql` and `<connection>-schema.dump` file in the directory. A
 /// missing directory embeds none, so an application compiles before its first dump.
 pub(crate) fn expand(literal: LitStr) -> syn::Result<TokenStream> {
     let error = |message: String| syn::Error::new(literal.span(), message);
@@ -19,7 +19,9 @@ pub(crate) fn expand(literal: LitStr) -> syn::Result<TokenStream> {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            if path.is_file() && (name.ends_with("-schema.sql") || name.ends_with("-schema.dump")) {
+            if path.is_file()
+                && (name.ends_with("-schema.sql") || name.ends_with("-schema.surql") || name.ends_with("-schema.dump"))
+            {
                 let name = name.to_owned();
                 let path = path
                     .to_str()

@@ -87,6 +87,8 @@ pub(crate) struct Pool {
     permits: Arc<Semaphore>,
     state: Mutex<PoolState>,
     drained: Notify,
+    #[cfg(feature = "database-surrealdb")]
+    closing: Notify,
 }
 
 impl Pool {
@@ -127,6 +129,8 @@ impl Pool {
                 closed: false,
             }),
             drained: Notify::new(),
+            #[cfg(feature = "database-surrealdb")]
+            closing: Notify::new(),
         });
 
         if !test_pinned
@@ -205,6 +209,8 @@ impl Pool {
             let mut state = self.state();
             state.closed = true;
             self.permits.close();
+            #[cfg(feature = "database-surrealdb")]
+            self.closing.notify_waiters();
             let conns: Vec<DriverConn> = state.idle.drain(..).map(|entry| entry.conn).collect();
             state.in_flight_closes += conns.len();
             conns
@@ -215,6 +221,8 @@ impl Pool {
 
     async fn close(&self) {
         self.permits.close();
+        #[cfg(feature = "database-surrealdb")]
+        self.closing.notify_waiters();
         loop {
             let (to_close, waiting) = {
                 let mut state = self.state();
@@ -236,6 +244,12 @@ impl Pool {
                 }
             }
             notified.await;
+        }
+        #[cfg(feature = "database-surrealdb")]
+        if let Some(options) = self.options.surrealdb()
+            && let Some(engine) = options.engine.get()
+        {
+            let _ = engine.shutdown().await;
         }
     }
 
@@ -298,8 +312,10 @@ impl Pool {
             // Roll back a dropped transaction before the checkout reset, whose release would keep its writes.
             if let Some(depth) = entry.pending_rollback_to {
                 if depth == 0 {
-                    // Roll back in place so closing doesn't destroy a private in-memory SQLite database.
-                    let _ = entry.conn.execute_simple("ROLLBACK").await;
+                    if !entry.conn.rollback_abandoned(deadline).await {
+                        self.close_in_background(entry.conn);
+                        continue;
+                    }
                 } else {
                     let sql = super::transaction::rollback_savepoint_sql(depth);
                     if entry.conn.execute_simple(&sql).await.is_err() {
@@ -468,6 +484,19 @@ impl std::fmt::Debug for Lease {
 }
 
 impl Lease {
+    // Long-lived subscriptions need a chance to release their leases before
+    // shutdown waits for every checked-out connection to drain.
+    #[cfg(feature = "database-surrealdb")]
+    pub(super) fn pool_closing(&self) -> impl Future<Output = ()> + Send + use<> {
+        let pool = Arc::clone(&self.pool);
+        async move {
+            let closing = pool.closing.notified();
+            if !pool.permits.is_closed() {
+                closing.await;
+            }
+        }
+    }
+
     /// Mark the connection free of unread results and open transactions, after a statement ran to completion.
     pub(crate) fn mark_clean(&mut self) {
         self.clean.store(true, Ordering::Release);
@@ -663,6 +692,23 @@ pub(super) struct Pools {
 
 impl Pools {
     pub(super) fn new(mode: Mode, config: &ConnectionConfig) -> Self {
+        // SurrealDB has no savepoints. A fresh store per test (including
+        // secondary connections) allows real commits without touching the
+        // application's database. A missing memory feature fails closed.
+        #[cfg(feature = "database-surrealdb")]
+        let mode = if matches!(mode, Mode::Test { .. })
+            && DriverOptions::detect_driver(&config.source) == Some(Driver::SurrealDb)
+        {
+            let memory = crate::config::database::SurrealOptions::memory()
+                .namespace("laravel")
+                .database("test");
+            Mode::Test {
+                database: Some(Arc::new(Source::SurrealDb(memory))),
+                pinned: false,
+            }
+        } else {
+            mode
+        };
         let reader = (matches!(mode, Mode::Configured) && config.read.is_some()).then(|| Group::new(mode.clone()));
         let outside_transaction = (matches!(mode, Mode::Test { pinned: true, .. }) && !is_sqlite(&config.source))
             .then(|| Group::new(mode.clone()));
@@ -830,6 +876,7 @@ impl Group {
 fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result<Vec<Arc<Pool>>> {
     let config = &entry.config;
     let expected = entry.driver;
+    let isolated = expected.is_surrealdb() && matches!(mode, Mode::Test { .. });
     let targets = match mode.database() {
         Some(database) => vec![(Cow::Borrowed(database), None)],
         None => shuffled_targets(&config.source, endpoint)?,
@@ -859,6 +906,19 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
         .into_iter()
         .map(|(source, host)| {
             let options = DriverOptions::resolve(&source, &entry.base_path, host)?;
+            #[cfg(feature = "database-surrealdb")]
+            if let Some(options) = options.surrealdb() {
+                options.check_provider(!isolated && config.password_provider.is_some())?;
+                if !isolated
+                    && (config.read.is_some() || config.write.is_some())
+                    && (options.settings.protocol.embedded()
+                        || super::driver::surreal::Options::embedded(&config.source))
+                {
+                    return Err(crate::error::fail(
+                        "embedded SurrealDB doesn't support remote read/write endpoints",
+                    ));
+                }
+            }
             if !DriverOptions::same_backend(options.driver(), expected) {
                 return Err(crate::error::fail(format!(
                     "database endpoint for `{}` doesn't use {}",
@@ -878,9 +938,13 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
                 ),
                 Mode::Test { pinned, .. } => Pool::new(
                     options,
-                    config.password_provider.clone(),
+                    if isolated {
+                        None
+                    } else {
+                        config.password_provider.clone()
+                    },
                     Arc::clone(&statements),
-                    1,
+                    if isolated { config.max_connections } else { 1 },
                     (*config.acquire_timeout).min(TEST_ACQUIRE_TIMEOUT),
                     None,
                     None,

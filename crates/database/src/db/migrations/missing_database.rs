@@ -56,6 +56,12 @@ impl MissingDatabase {
                 };
                 (name, source)
             }
+            #[cfg(feature = "database-surrealdb")]
+            DriverOptions::SurrealDb(_) => {
+                return Err(crate::error::fail(
+                    "provision the SurrealDB namespace and database with a privileged account before migrating",
+                ));
+            }
             #[cfg(feature = "database-sqlite")]
             DriverOptions::Sqlite(_) => unreachable!("only PostgreSQL and MySQL report a missing database"),
         };
@@ -74,6 +80,12 @@ impl MissingDatabase {
             Driver::Postgres => format!("CREATE DATABASE \"{}\"", self.name.replace('"', "\"\"")),
             Driver::MySql | Driver::MariaDb => {
                 format!("CREATE DATABASE IF NOT EXISTS `{}`", self.name.replace('`', "``"))
+            }
+            #[cfg(feature = "database-surrealdb")]
+            Driver::SurrealDb => {
+                return Err(crate::error::fail(
+                    "SurrealDB needs an explicitly provisioned namespace and database",
+                ));
             }
             Driver::Sqlite => unreachable!("only PostgreSQL and MySQL databases are created"),
         };

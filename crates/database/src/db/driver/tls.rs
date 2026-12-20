@@ -1,4 +1,4 @@
-//! `rustls` client TLS configuration for PostgreSQL connections.
+//! `rustls` client TLS configuration for PostgreSQL and SurrealDB connections.
 
 use std::path::Path;
 use std::sync::Arc;

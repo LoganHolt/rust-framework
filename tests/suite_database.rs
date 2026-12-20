@@ -2,6 +2,9 @@
 
 mod support;
 
+#[cfg(any(feature = "database-sqlite", feature = "database-surrealdb-mem"))]
+laravel::db::migrations!(fn framework = "tests/fixtures/migrations/framework");
+
 #[cfg(feature = "database-sqlite")]
 mod database;
 #[cfg(feature = "database-sqlite")]
@@ -20,6 +23,8 @@ mod database_query_aggregates;
 mod database_query_builder;
 #[cfg(feature = "database-sqlite")]
 mod database_schema;
+#[cfg(feature = "database-surrealdb")]
+mod database_surrealdb;
 #[cfg(feature = "database-sqlite")]
 mod database_writes;
 #[cfg(feature = "database-sqlite")]

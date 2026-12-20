@@ -18,11 +18,16 @@ use futures_util::FutureExt as _;
 use futures_util::future::BoxFuture;
 use jiff::ZonedDateTimeArithmetic;
 
+#[cfg(feature = "database-surrealdb")]
+mod surrealdb;
+#[cfg(feature = "database-surrealdb")]
+pub use surrealdb::{SurrealAuthLevel, SurrealOptions, SurrealProtocol};
+
 use super::Env;
 use crate::db::{SqlSafeStr, SqlStr};
 use crate::time::ExactDuration;
 
-/// The named database connections, each to SQLite, PostgreSQL, MySQL, or MariaDB.
+/// The named database connections, each to SQLite, PostgreSQL, MySQL, MariaDB, or SurrealDB.
 ///
 /// | Field | Variable | Default |
 /// | --- | --- | --- |
@@ -232,6 +237,13 @@ impl ConnectionConfig {
     /// connection is first used.
     pub fn new(url: impl Into<String>) -> Self {
         Self::from_source(Source::Url(url.into()))
+    }
+
+    /// Returns a SurrealDB connection using typed options.
+    #[cfg(feature = "database-surrealdb")]
+    #[must_use]
+    pub const fn surrealdb(options: SurrealOptions) -> Self {
+        Self::from_source(Source::SurrealDb(options))
     }
 
     /// Returns a SQLite connection that uses typed options.
@@ -459,7 +471,7 @@ impl ConnectionConfig {
     /// [`acquire_timeout`](Self::acquire_timeout), and not when the pool hands out a connection
     /// that's already open, so a password only needs to stay valid until the connection has
     /// logged in. When the provider fails, acquiring the connection fails with its error.
-    /// PostgreSQL and MySQL connections use it; SQLite connections have no password and refuse it.
+    /// PostgreSQL, MySQL and authenticated remote SurrealDB connections use it.
     ///
     /// ```
     /// use laravel::config::database::ConnectionConfig;
@@ -560,8 +572,8 @@ impl fmt::Debug for ConnectionConfig {
 
 /// What a connection connects to, as a URL or as typed options for one driver.
 ///
-/// A URL's scheme selects its driver: `sqlite:`, `postgres://` or `postgresql://`, `mysql://`, or
-/// `mariadb://`. MySQL and MariaDB share a driver but not every statement, so the scheme also
+/// A URL's scheme selects its driver. Supported schemes include `sqlite:`, `postgres://`,
+/// `postgresql://`, `mysql://`, `mariadb://`, and `surreal://`. MySQL and MariaDB share a driver but not every statement, so the scheme also
 /// tells the query and schema builders which of the two to write SQL for. SQLite paths, including
 /// the filenames in typed options, are relative to the application's base path. Each typed
 /// options variant needs its driver's Cargo feature.
@@ -581,6 +593,9 @@ impl fmt::Debug for ConnectionConfig {
 pub enum Source {
     /// A URL, such as `postgres://app:secret@localhost/app`, including any credentials.
     Url(String),
+    /// Typed SurrealDB transport, scope and authentication settings.
+    #[cfg(feature = "database-surrealdb")]
+    SurrealDb(SurrealOptions),
     /// Typed SQLite options, such as the file, pragmas, and connection settings.
     #[cfg(feature = "database-sqlite")]
     Sqlite(SqliteOptions),
@@ -1179,6 +1194,8 @@ impl fmt::Debug for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let variant = match self {
             Self::Url(_) => "Url",
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb(_) => "SurrealDb",
             #[cfg(feature = "database-sqlite")]
             Self::Sqlite(_) => "Sqlite",
             #[cfg(feature = "database-postgres")]
@@ -1224,7 +1241,7 @@ impl Endpoint {
         }
     }
 
-    /// Returns an endpoint that connects to other PostgreSQL or MySQL hosts, such as `replica-1`
+    /// Returns an endpoint that connects to other PostgreSQL, MySQL or SurrealDB hosts, such as `replica-1`
     /// or `10.0.0.6:5432`, and keeps the source's credentials, database, and options.
     pub fn hosts(addresses: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {

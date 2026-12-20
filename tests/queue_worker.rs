@@ -209,6 +209,7 @@ fn at(seconds: i64) -> Timestamp {
 }
 
 /// The time `seconds` after the epoch as an SQL literal.
+#[cfg(feature = "database-sqlite")]
 fn sql_at(seconds: i64) -> String {
     format!("'{}'", at(seconds).strftime("%Y-%m-%dT%H:%M:%S+00:00"))
 }
@@ -222,6 +223,7 @@ async fn application_with(url: impl Into<String>, configure: impl FnOnce(&mut Co
     let reported = Reported::default();
     let app = Application::configure()
         .replace_env(Env::default())
+        .with_migrations(crate::framework())
         .with_config(move |config, _| {
             configure(config);
             config.queue.default = "database".into();
@@ -263,6 +265,9 @@ async fn application_with(url: impl Into<String>, configure: impl FnOnce(&mut Co
         .create();
     app.scope(async || {
         let connection = db::default_connection()?;
+        if connection.driver().is_surrealdb() {
+            return db::migrate().await.map(drop);
+        }
         for table in ["jobs", "failed_jobs"] {
             connection
                 .query(db::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
@@ -274,6 +279,7 @@ async fn application_with(url: impl Into<String>, configure: impl FnOnce(&mut Co
             .query(create_failed_table(connection.driver()))
             .statement()
             .await
+            .map(drop)
     })
     .await
     .unwrap();
@@ -325,7 +331,7 @@ struct Row {
 async fn rows(app: &Application) -> Vec<Row> {
     app.scope(async || {
         db::default_connection()?
-            .query("SELECT queue, attempts, reserved_at, available_at FROM jobs ORDER BY id")
+            .query("SELECT queue, attempts, reserved_at, available_at, id FROM jobs ORDER BY id")
             .select_as()
             .await
     })
@@ -344,7 +350,7 @@ struct FailedRow {
 async fn failed(app: &Application) -> Vec<FailedRow> {
     app.scope(async || {
         db::default_connection()?
-            .query("SELECT job_id, connection, queue, error FROM failed_jobs ORDER BY id")
+            .query("SELECT job_id, connection, queue, error, id FROM failed_jobs ORDER BY id")
             .select_as()
             .await
     })
@@ -462,11 +468,7 @@ async fn worker_contract(app: &Application) {
 
     dispatch(app, Flaky { id: 3, failures: 0 }).await;
     dispatch(app, Poll).await;
-    statement(
-        app,
-        &format!("UPDATE jobs SET attempts = 1, reserved_at = {}", sql_at(NOW - 120)),
-    )
-    .await;
+    set_reservation(app, None, NOW - 120).await;
     let result = work(app, "--queue=default,polls").await;
     result.assert_successful();
     let records = records(app).await;
@@ -549,6 +551,17 @@ async fn sizes(app: &Application) -> QueueSizes {
     .expect("the database driver counts its jobs")
 }
 
+async fn set_reservation(app: &Application, payload: Option<&str>, seconds: i64) {
+    app.scope(async || {
+        db::table("jobs")
+            .filter(payload.map(|name| db::col("payload").contains(name)))
+            .update(db::values! { attempts: 1, reserved_at: at(seconds) })
+            .await
+    })
+    .await
+    .unwrap();
+}
+
 async fn sizes_contract(app: &Application) {
     dispatch(app, Note("now".into())).await;
     app.scope(async || Note("later".into()).dispatch().delay(30.seconds()).await)
@@ -556,22 +569,8 @@ async fn sizes_contract(app: &Application) {
         .unwrap();
     dispatch(app, Note("running".into())).await;
     dispatch(app, Note("abandoned".into())).await;
-    statement(
-        app,
-        &format!(
-            "UPDATE jobs SET attempts = 1, reserved_at = {} WHERE payload LIKE '%running%'",
-            sql_at(NOW)
-        ),
-    )
-    .await;
-    statement(
-        app,
-        &format!(
-            "UPDATE jobs SET attempts = 1, reserved_at = {} WHERE payload LIKE '%abandoned%'",
-            sql_at(NOW - 120)
-        ),
-    )
-    .await;
+    set_reservation(app, Some("running"), NOW).await;
+    set_reservation(app, Some("abandoned"), NOW - 120).await;
 
     assert_eq!(
         sizes(app).await,
@@ -599,6 +598,33 @@ async fn sizes_contract(app: &Application) {
 async fn sqlite_workers_retry_fail_and_recover_jobs() {
     let (_directory, url) = sqlite("queue-worker");
     let app = application(url).await;
+    sizes_contract(&app).await;
+    worker_contract(&app).await;
+}
+
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn surrealdb_workers_retry_fail_and_recover_jobs() {
+    surrealdb_queue_contract("surreal+mem://test/queue", "surreal+mem://test/workers").await;
+}
+
+#[cfg(feature = "database-surrealdb")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires LARAVEL_TEST_SURREALDB_URL pointing to a disposable root instance"]
+async fn surrealdb_server_retries_fails_and_recovers_jobs() -> laravel::Result<()> {
+    let queue = crate::support::surreal_url("queue")?;
+    let workers = crate::support::surreal_url("workers")?;
+    surrealdb_queue_contract(queue.as_str(), workers.as_str()).await;
+    Ok(())
+}
+
+#[cfg(feature = "database-surrealdb")]
+async fn surrealdb_queue_contract(queue: &str, workers: &str) {
+    let app = crate::support::surreal_fixture(crate::queue::database::application(queue)).await;
+    crate::queue::database::push_contract(&app).await;
+    crate::queue::database::transaction_contract(&app).await;
+    crate::queue::database::bulk_contract(&app).await;
+    let app = crate::support::surreal_fixture(application(workers)).await;
     sizes_contract(&app).await;
     worker_contract(&app).await;
 }

@@ -105,6 +105,12 @@ database = ["dep:fake", "dep:laravel-rust-model-macros", "laravel_core/database"
 database-sqlite = ["database", "laravel_core/database-sqlite", "laravel_database/database-sqlite", "laravel_cache/database-sqlite", "laravel_http/database-sqlite", "laravel_queue/database-sqlite", "laravel_events/database-sqlite", "laravel_notifications/database-sqlite", "laravel_workflow/database-sqlite", "laravel_schedule/database-sqlite", "laravel_feature/database-sqlite", "laravel_search?/database-sqlite", "laravel_ai?/database-sqlite"]
 ## PostgreSQL database connections.
 database-postgres = ["database", "laravel_core/database-postgres", "laravel_database/database-postgres", "laravel_cache/database-postgres", "laravel_http/database-postgres", "laravel_queue/database-postgres", "laravel_events/database-postgres", "laravel_notifications/database-postgres", "laravel_workflow/database-postgres", "laravel_schedule/database-postgres", "laravel_feature/database-postgres", "laravel_search?/database-postgres", "laravel_ai?/database-postgres"]
+## SurrealDB 4.1 over WebSocket or HTTP, including TLS.
+database-surrealdb = ["database", "laravel_core/database-surrealdb", "laravel_database/database-surrealdb", "laravel_cache/database-surrealdb", "laravel_http/database-surrealdb", "laravel_queue/database-surrealdb", "laravel_events/database-surrealdb", "laravel_notifications/database-surrealdb", "laravel_workflow/database-surrealdb", "laravel_schedule/database-surrealdb", "laravel_feature/database-surrealdb", "laravel_search?/database-surrealdb", "laravel_ai?/database-surrealdb"]
+## Embedded in-memory SurrealDB, for example in tests.
+database-surrealdb-mem = ["database-surrealdb", "laravel_database/database-surrealdb-mem"]
+## Embedded SurrealDB with on-disk SurrealKV storage.
+database-surrealdb-kv = ["database-surrealdb", "laravel_database/database-surrealdb-kv"]
 ## MySQL and MariaDB database connections.
 database-mysql = ["database", "laravel_core/database-mysql", "laravel_database/database-mysql", "laravel_cache/database-mysql", "laravel_http/database-mysql", "laravel_queue/database-mysql", "laravel_events/database-mysql", "laravel_notifications/database-mysql", "laravel_workflow/database-mysql", "laravel_schedule/database-mysql", "laravel_feature/database-mysql", "laravel_search?/database-mysql", "laravel_ai?/database-mysql"]
 ## Named, lazy Redis connections: `laravel::redis`, and the `redis` cache store, session driver and queue driver.
@@ -345,6 +351,7 @@ sha2 = "0.11"
 shlex = "2"
 signal-hook = { version = "0.3.18", default-features = false }
 subtle = "2"
+surrealdb = { version = "4.1.2", default-features = false }
 syn = { version = "2", default-features = false, features = ["derive", "full", "parsing", "proc-macro", "printing", "visit-mut"] }
 sync_wrapper = "1"
 tempfile = "3"

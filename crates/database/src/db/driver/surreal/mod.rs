@@ -1,0 +1,419 @@
+//! A pool slot owns a session. The SDK moves that session into an interactive
+//! transaction and returns it only after a successful commit or cancellation.
+
+mod codec;
+mod error;
+pub(crate) mod live;
+mod options;
+
+use std::borrow::Cow;
+
+use futures_util::StreamExt as _;
+use futures_util::future::BoxFuture;
+use futures_util::stream::BoxStream;
+use surrealdb::engine::any::{self, Any};
+use surrealdb::method::{Query, StreamItem, Transaction};
+use surrealdb::opt::{Config, auth};
+use surrealdb::types::Value as Native;
+use tokio::time::{Instant, timeout_at};
+
+use crate::config::database::{SslMode, SurrealAuthLevel as Auth, SurrealProtocol as Protocol};
+use crate::db::Value;
+use crate::db::surrealql::{Statement, statements};
+use crate::db::transaction::Lifecycle;
+
+use super::{DatabaseError, DriverResult, DriverResultSet, DriverRow};
+pub(crate) use codec::SurrealRow;
+use error::check;
+pub(crate) use options::Options;
+
+type Client = surrealdb::Surreal<Any>;
+type Result<T> = std::result::Result<T, DatabaseError>;
+
+// Transaction contains a native Value, whose auto-trait proof alone can
+// consume the handler's entire recursion budget. Keep that proof here,
+// outside the types stored in every application connection pool.
+trait ActiveTransaction: Send + Sync {
+    fn client(&self) -> &Client;
+    fn query<'a>(&'a self, sql: Cow<'a, str>) -> Query<'a, Any>;
+    fn finish(self: Box<Self>, command: Lifecycle) -> BoxFuture<'static, Result<Client>>;
+}
+
+impl ActiveTransaction for Transaction<Any> {
+    fn client(&self) -> &Client {
+        Transaction::client(self)
+    }
+
+    fn query<'a>(&'a self, sql: Cow<'a, str>) -> Query<'a, Any> {
+        Transaction::query(self, sql)
+    }
+
+    fn finish(self: Box<Self>, command: Lifecycle) -> BoxFuture<'static, Result<Client>> {
+        Box::pin(async move {
+            match command {
+                Lifecycle::Commit => self.commit().await,
+                Lifecycle::Rollback => self.cancel().await,
+                _ => return Err(protocol("invalid SurrealDB transaction state")),
+            }
+            .map_err(DatabaseError::from)
+        })
+    }
+}
+
+enum Session {
+    Idle(Client),
+    InTransaction(Box<dyn ActiveTransaction>),
+    Closed,
+}
+
+pub(crate) struct SurrealConn {
+    session: Session,
+    protocol: Protocol,
+}
+
+fn protocol(reason: &str) -> DatabaseError {
+    DatabaseError::Protocol(reason.into())
+}
+
+impl SurrealConn {
+    pub(super) async fn connect(options: &Options, deadline: Instant) -> Result<Self> {
+        timeout_at(deadline, Self::open(options))
+            .await
+            .map_err(|_| DatabaseError::PoolTimedOut)?
+    }
+
+    async fn open(options: &Options) -> Result<Self> {
+        let o = &options.settings;
+        let address = options.endpoint().map_err(|_| protocol("invalid SurrealDB endpoint"))?;
+        let mut config = Config::new();
+        if o.protocol.secure() {
+            config = config.rustls(super::tls::client_config(
+                SslMode::VerifyFull,
+                o.ssl_root_cert.as_deref(),
+                o.ssl_client_cert.as_deref(),
+                o.ssl_client_key.as_deref(),
+            )?);
+        }
+        let connect = || async move { any::connect((address, config)).await.map_err(DatabaseError::from) };
+        let client = if o.protocol.embedded() {
+            options.engine.get_or_try_init(connect).await?.clone()
+        } else {
+            connect().await?
+        };
+
+        let username = o.username.clone().unwrap_or_default();
+        let password = o.password.clone().unwrap_or_default();
+        let namespace = o.namespace.clone();
+        let database = o.database.clone();
+        let auth = match o.auth_level {
+            Auth::None => Ok(()),
+            Auth::Root => client.signin(auth::Root { username, password }).await.map(|_| ()),
+            Auth::Namespace => client
+                .signin(auth::Namespace {
+                    namespace,
+                    username,
+                    password,
+                })
+                .await
+                .map(|_| ()),
+            Auth::Database => client
+                .signin(auth::Database {
+                    namespace,
+                    database,
+                    username,
+                    password,
+                })
+                .await
+                .map(|_| ()),
+            Auth::Token => client
+                .authenticate(o.token.clone().unwrap_or_default())
+                .await
+                .map(|_| ()),
+        };
+        auth.map_err(|_| protocol("SurrealDB authentication failed"))?;
+        client.use_ns(&o.namespace).use_db(&o.database).await?;
+        let mut scope = client.query("RETURN session::ns(); RETURN session::db()").await?;
+        if check(&mut scope)? != 2
+            || scope.take::<Native>(0)? != Native::String(o.namespace.clone())
+            || scope.take::<Native>(1)? != Native::String(o.database.clone())
+        {
+            return Err(protocol(
+                "SurrealDB failed to select the configured namespace and database",
+            ));
+        }
+        Ok(Self {
+            session: Session::Idle(client),
+            protocol: o.protocol,
+        })
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        matches!(self.session, Session::Closed)
+    }
+
+    pub(super) fn in_transaction(&self) -> bool {
+        matches!(self.session, Session::InTransaction(_))
+    }
+
+    fn idle(&self) -> Result<&Client> {
+        match &self.session {
+            Session::Idle(client) => Ok(client),
+            _ => Err(protocol("expected an idle SurrealDB session")),
+        }
+    }
+
+    pub(crate) async fn version(&self) -> Result<String> {
+        // This RPC reads server metadata only. All SurrealQL goes through
+        // the transaction itself, never its underlying client.
+        let client = match &self.session {
+            Session::InTransaction(tx) => tx.client(),
+            _ => self.idle()?,
+        };
+        Ok(client.version().await?.to_string())
+    }
+
+    pub(super) async fn ping(&self) -> Result<()> {
+        self.idle()?.health().await.map_err(DatabaseError::from)
+    }
+
+    pub(super) async fn close(self) {
+        let client = match self.session {
+            Session::Idle(client) => client,
+            Session::InTransaction(tx) => match tx.finish(Lifecycle::Rollback).await {
+                Ok(client) => client,
+                Err(_) => return,
+            },
+            Session::Closed => return,
+        };
+        // An embedded session shares the pool's store. Shutting it down here
+        // would invalidate every other session and erase a memory database.
+        if !self.protocol.embedded() {
+            let _ = client.shutdown().await;
+        }
+    }
+
+    pub(super) async fn lifecycle(&mut self, command: Lifecycle) -> Result<DriverResult> {
+        if matches!(self.protocol, Protocol::Http | Protocol::Https) {
+            return Err(protocol(
+                "interactive SurrealDB transactions require WebSocket or an embedded engine",
+            ));
+        }
+        if command == Lifecycle::Begin && self.in_transaction() {
+            return Err(protocol("SurrealDB doesn't support savepoints"));
+        }
+        // A cancelled future or ambiguous failure leaves the slot closed.
+        let session = std::mem::replace(&mut self.session, Session::Closed);
+        self.session = match (session, command) {
+            (Session::Idle(client), Lifecycle::Begin) => Session::InTransaction(Box::new(client.begin().await?)),
+            (Session::InTransaction(tx), command) => Session::Idle(tx.finish(command).await?),
+            _ => return Err(protocol("invalid SurrealDB transaction state")),
+        };
+        Ok(DriverResult::default())
+    }
+
+    fn prepare<'a>(
+        &'a self,
+        sql: &'a str,
+        params: &[Value<'static>],
+        precision: u8,
+    ) -> Result<(Query<'a, Any>, Vec<Statement>)> {
+        let shapes = statements(sql)?;
+        let mut batch = false;
+        for shape in &shapes {
+            if matches!(shape.operation.as_str(), "USE" | "OPTION") {
+                return Err(protocol(
+                    "SurrealDB session settings belong in the connection configuration",
+                ));
+            }
+            if shape.operation == "LIVE SELECT" {
+                return Err(protocol(
+                    "LIVE SELECT needs a dedicated subscription, not a pooled query",
+                ));
+            }
+            if self.in_transaction() && matches!(shape.operation.as_str(), "BEGIN" | "COMMIT" | "CANCEL" | "ROLLBACK") {
+                return Err(protocol(
+                    "raw transaction control inside a Laravel transaction is unsupported",
+                ));
+            }
+            match shape.operation.as_str() {
+                "BEGIN" if !batch => batch = true,
+                "COMMIT" | "CANCEL" | "ROLLBACK" if batch => batch = false,
+                "BEGIN" | "COMMIT" | "CANCEL" | "ROLLBACK" => {
+                    return Err(protocol("unmatched SurrealDB transaction control"));
+                }
+                _ => {}
+            }
+        }
+        if batch {
+            return Err(protocol("complete a raw SurrealDB transaction in one request"));
+        }
+        let (sql, vars) = codec::parameters(sql, params, precision, !self.protocol.embedded())?;
+        let query = match &self.session {
+            Session::Idle(client) => client.query(sql),
+            Session::InTransaction(tx) => tx.query(sql),
+            Session::Closed => return Err(protocol("the SurrealDB session is closed")),
+        };
+        Ok((query.bind(vars), shapes))
+    }
+
+    async fn run(&self, sql: &str, params: &[Value<'static>], precision: u8) -> Result<Vec<(Native, Statement)>> {
+        let (query, shapes) = self.prepare(sql, params, precision)?;
+        let mut response = query.await?;
+        let count = check(&mut response)?;
+        let mut slots = Vec::with_capacity(count);
+        let mut shapes = shapes.into_iter();
+        for i in 0..count {
+            slots.push((response.take::<Native>(i)?, shapes.next().unwrap_or_default()));
+        }
+        Ok(slots)
+    }
+
+    pub(super) async fn result_sets(
+        &self,
+        sql: &str,
+        params: &[Value<'static>],
+        precision: u8,
+    ) -> Result<Vec<DriverResultSet>> {
+        Ok(self
+            .run(sql, params, precision)
+            .await?
+            .into_iter()
+            .map(|(value, shape)| {
+                let rows = rows(value, &shape);
+                let count = if shape.writes() { rows.len() as u64 } else { 0 };
+                (
+                    rows,
+                    DriverResult {
+                        rows_affected: count,
+                        last_insert_id: None,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    pub(super) async fn rows(&self, sql: &str, params: &[Value<'static>], precision: u8) -> Result<Vec<DriverRow>> {
+        Ok(self
+            .run(sql, params, precision)
+            .await?
+            .pop()
+            .map(|(value, shape)| rows(value, &shape))
+            .unwrap_or_default())
+    }
+
+    pub(super) async fn returning(
+        &self,
+        sql: &str,
+        params: &[Value<'static>],
+        precision: u8,
+        limit: usize,
+    ) -> Result<(Vec<DriverRow>, bool)> {
+        let mut rows = self.rows(sql, params, precision).await?;
+        let modified = !rows.is_empty();
+        rows.truncate(limit);
+        Ok((rows, modified))
+    }
+
+    pub(super) async fn execute(&self, sql: &str, params: &[Value<'static>], precision: u8) -> Result<DriverResult> {
+        let slots = self.run(sql, params, precision).await?;
+        let rows_affected = slots
+            .into_iter()
+            .filter(|(_, shape)| shape.writes())
+            .map(|(value, shape)| match value {
+                Native::Array(array) if !shape.only => array.len() as u64,
+                Native::None => 0,
+                _ => 1,
+            })
+            .sum();
+        Ok(DriverResult {
+            rows_affected,
+            last_insert_id: None,
+        })
+    }
+
+    pub(super) async fn column_names(&self, sql: &str) -> Result<Vec<String>> {
+        let mut shapes = statements(sql)?;
+        if shapes.len() != 1 || shapes[0].operation != "SELECT" {
+            return Err(protocol("SurrealDB projection discovery requires a single SELECT"));
+        }
+        let mut shape = shapes.remove(0);
+        if shape.wildcard {
+            let table = shape
+                .table
+                .ok_or_else(|| protocol("cannot infer a SurrealDB wildcard projection"))?;
+            let sql = "INFO FOR TABLE $_p1 STRUCTURE";
+            let Some((Native::Object(info), _)) = self.run(sql, &[table.into()], 9).await?.pop() else {
+                return Err(protocol("SurrealDB returned no table metadata"));
+            };
+            shape.names.push("id".into());
+            if let Some(Native::Array(fields)) = info.get("fields") {
+                for field in fields.iter() {
+                    if let Native::Object(def) = field
+                        && let Some(Native::String(name)) = def.get("name")
+                        && !shape.names.contains(name)
+                    {
+                        shape.names.push(name.clone());
+                    }
+                }
+            }
+        }
+        Ok(shape.names)
+    }
+
+    pub(super) fn query_stream<'a>(
+        &'a self,
+        sql: &'a str,
+        params: &[Value<'static>],
+        precision: u8,
+    ) -> Result<BoxStream<'a, Result<DriverRow>>> {
+        let (query, shapes) = self.prepare(sql, params, precision)?;
+        let last = shapes.len().saturating_sub(1);
+        let shape = shapes.into_iter().last().unwrap_or_default();
+        // The SDK flattens arrays in ONLY projections and omits NONE
+        // values in some streams. Fetch these scalar results intact.
+        if shape.only || shape.operation == "RETURN" {
+            return Ok(Box::pin(async_stream::try_stream! {
+                let mut response = query.await?;
+                if check(&mut response)? > last {
+                    for row in rows(response.take::<Native>(last)?, &shape) {
+                        yield row;
+                    }
+                }
+            }));
+        }
+        let mut stream = query.stream_items()?;
+        Ok(Box::pin(async_stream::try_stream! {
+            let mut cancelled = None;
+            while let Some(item) = stream.next().await {
+                match item? {
+                    StreamItem::Row { statement, value } => {
+                        if statement == last && cancelled.is_none() {
+                            yield SurrealRow::wrap(value, &shape.names, shape.scalar);
+                        }
+                    }
+                    StreamItem::StatementEnd { result, .. } => {
+                        if let Err(error) = result {
+                            if !error::secondary(&error) {
+                                Err(DatabaseError::from(error))?;
+                            } else if cancelled.is_none() {
+                                cancelled = Some(error);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(error) = cancelled {
+                Err(DatabaseError::from(error))?;
+            }
+        }))
+    }
+}
+
+fn rows(value: Native, shape: &Statement) -> Vec<DriverRow> {
+    let wrap = |v| SurrealRow::wrap(v, &shape.names, shape.scalar);
+    match value {
+        Native::Array(array) if !shape.only => array.into_iter().map(wrap).collect(),
+        Native::None if shape.operation != "RETURN" => Vec::new(),
+        value => vec![wrap(value)],
+    }
+}

@@ -290,7 +290,7 @@ impl DatabaseAssertion {
     }
 
     async fn rows(&self, connection: &Connection, columns: &Map<String, Value>) -> Vec<Row> {
-        // The builder can't cast a column to text, so this select stays SQL...
+        // Compare as text so even large integer keys retain their exact value.
         let driver = connection.driver();
         let text = match driver {
             Driver::MySql | Driver::MariaDb => "CHAR",
@@ -301,7 +301,20 @@ impl DatabaseAssertion {
         } else {
             columns
                 .keys()
-                .map(|column| format!("CAST({} AS {text})", quote(driver, column)))
+                .enumerate()
+                .map(|(i, column)| {
+                    let name = quote(driver, column);
+                    if !driver.is_surrealdb() {
+                        return format!("CAST({name} AS {text})");
+                    }
+                    // Preserve missing positions, use scalar keys and decode
+                    // native numbers without SurrealQL's width suffixes.
+                    if column == "id" {
+                        format!("record::id(id) AS c{i}")
+                    } else {
+                        format!("({name} ?? NULL) AS c{i}")
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -318,7 +331,15 @@ impl DatabaseAssertion {
             .iter()
             .map(|row| {
                 (0..columns.len())
-                    .map(|index| row.try_get::<Option<String>>(index))
+                    .map(|index| {
+                        if driver.is_surrealdb() {
+                            return Ok(row.try_get::<Option<Value>>(index)?.map(|value| match value {
+                                Value::String(text) => text,
+                                value => value.to_string(),
+                            }));
+                        }
+                        row.try_get::<Option<String>>(index)
+                    })
                     .collect::<crate::Result<Row>>()
                     .unwrap_or_else(|error| self.unreadable(&error))
             })

@@ -42,6 +42,8 @@ pub struct Blueprint {
 /// Options that apply to the table itself.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TableOptions {
+    #[cfg(feature = "database-surrealdb")]
+    pub(crate) relation: Option<(TableName, TableName)>,
     pub(crate) temporary: bool,
     pub(crate) engine: Option<String>,
     pub(crate) charset: Option<String>,
@@ -431,9 +433,23 @@ impl Blueprint {
         self.column(name, Type::Geography)
     }
 
+    /// Create a SurrealDB relation table with enforced endpoints. Declare
+    /// only the extra attributes. SurrealDB supplies `in` and `out`.
+    #[cfg(feature = "database-surrealdb")]
+    pub fn relation(&mut self, from: &str, to: &str) {
+        self.options.relation = Some((TableName::parse(from), TableName::parse(to)));
+    }
+
+    /// Add a typed SurrealDB record link. The value must name `table`,
+    /// but the referenced record need not exist.
+    #[cfg(feature = "database-surrealdb")]
+    pub fn record(&mut self, name: impl Into<String>, table: &str) -> &mut ColumnDefinition {
+        self.column(name, Type::Record(TableName::parse(table)))
+    }
+
     /// Add a vector column that holds an embedding of `dimensions` floats.
     ///
-    /// Vector columns work on PostgreSQL with the pgvector extension and on MariaDB 11.7 or later.
+    /// Vector columns work on PostgreSQL with pgvector, MariaDB 11.7 or later, and SurrealDB.
     /// Calling [`ColumnDefinition::index`] on the column adds a vector index.
     pub fn vector(&mut self, name: impl Into<String>, dimensions: u32) -> &mut ColumnDefinition {
         self.column(name, Type::Vector(dimensions))
@@ -508,7 +524,7 @@ impl Blueprint {
     }
 
     /// Add a full-text index on `columns` for [`db::search`](crate::db::search), on PostgreSQL,
-    /// MySQL, and MariaDB. On PostgreSQL, the index covers the same expression that the search
+    /// MySQL, MariaDB, and SurrealDB. On PostgreSQL, the index covers the same expression that the search
     /// compiles to.
     pub fn full_text(&mut self, columns: impl IntoColumns) -> &mut IndexDefinition {
         self.push_index(IndexKind::FullText, columns.into_columns())
@@ -520,7 +536,9 @@ impl Blueprint {
     }
 
     /// Add a cosine-distance index on a vector column, for [`Expr::cosine_distance`]. The index
-    /// works on PostgreSQL with pgvector, as an HNSW index, and on MariaDB 11.7 or later.
+    /// works on PostgreSQL with pgvector, MariaDB 11.7 or later, and SurrealDB. On
+    /// SurrealDB, declare the field in the same blueprint. The default is HNSW.
+    /// Chain `.algorithm("diskann")` to use DiskANN.
     pub fn vector_index(&mut self, column: impl Into<String>) -> &mut IndexDefinition {
         self.push_index(IndexKind::Vector, vec![column.into()])
     }
@@ -1140,6 +1158,8 @@ pub(crate) enum Type {
     MacAddress,
     Geometry,
     Geography,
+    #[cfg(feature = "database-surrealdb")]
+    Record(TableName),
     Vector(u32),
 }
 
@@ -1203,6 +1223,8 @@ impl Type {
             Self::MacAddress => "mac_address",
             Self::Geometry => "geometry",
             Self::Geography => "geography",
+            #[cfg(feature = "database-surrealdb")]
+            Self::Record(_) => "record",
             Self::Vector(_) => "vector",
         }
     }
@@ -1288,12 +1310,10 @@ impl IndexDefinition {
         self
     }
 
-    /// On PostgreSQL, build the index `concurrently`, so that writes to the table continue while
-    /// the index builds.
-    ///
-    /// PostgreSQL can't build an index concurrently inside a transaction, so run the change on a
-    /// connection, such as in a migration that takes `&Connection`. Other databases ignore this
-    /// setting.
+    /// On PostgreSQL and SurrealDB, build the index concurrently with writes.
+    /// Run the change outside a transaction, such as in a migration that takes
+    /// `&Connection`. On SurrealDB, Laravel waits up to five minutes for the
+    /// committed index to become ready. Other databases ignore this setting.
     ///
     /// ```no_run
     /// # async fn example(db: &laravel::db::Connection) -> laravel::Result<()> {

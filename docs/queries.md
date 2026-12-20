@@ -33,7 +33,7 @@
 
 Most database interactions come down to reading and writing rows: listing recent posts, counting orders, or archiving inactive records. The query builder lets you build these queries fluently in Rust and decode typed rows back.
 
-Laravel generates the SQL for your active database driver, binds all values as parameters, and runs the query across PostgreSQL, MySQL, MariaDB, and SQLite using the same connections, read replicas, and transactions as [raw queries](database.md#raw-queries). Because [models](models.md) build on the query builder, the reads, updates, and deletes on this page apply to model queries as well.
+Laravel generates SQL or [SurrealQL](database.md#surrealql) for your active database driver, binds values as parameters, and runs the query on PostgreSQL, MySQL, MariaDB, SQLite, or SurrealDB using the same connections, read replicas, and transactions as [raw queries](database.md#raw-queries). Because [models](models.md) build on the query builder, the reads, updates, and deletes on this page apply to model queries as well.
 
 You may use `db::table` to begin a query for a table. It returns a fluent query builder, allowing you to chain constraints onto the query before retrieving the results with `get`. For example, this handler lists the ten most recent active users:
 
@@ -483,7 +483,7 @@ db::table("orders").filter(col("created_at").ge(&start) & col("created_at").lt(&
 <a name="full-text-search"></a>
 ### Full-text search
 
-A `like` condition gets slow on large text columns and can't rank its matches. For a search box over articles or posts, use a full-text search instead. `db::search(columns, terms)` is a condition that matches rows whose columns contain the search terms as words, not as an exact substring. It runs on PostgreSQL, MySQL, and MariaDB. Filtering by a search does not sort the results, so pass the same search to `order_by` if you want the most relevant matches first:
+A `like` condition gets slow on large text columns and can't rank its matches. For a search box over articles or posts, use a full-text search instead. `db::search(columns, terms)` is a condition that matches rows whose columns contain the search terms as words, not as an exact substring. It runs on PostgreSQL, MySQL, MariaDB, and SurrealDB. Filtering by a search does not sort the results, so pass the same search to `order_by` if you want the most relevant matches first:
 
 ```rust
 let search = db::search(["title", "body"], "query builder");
@@ -524,7 +524,7 @@ A query that uses another database's method fails when it runs. PostgreSQL stems
 <a name="vector-similarity"></a>
 ### Vector similarity
 
-Vector search finds rows by meaning rather than exact word matches. Store a vector embedding for each row and query for the rows closest to a target embedding. Vector queries run on PostgreSQL with the [pgvector](https://github.com/pgvector/pgvector) extension and on MariaDB 11.7 or later.
+Vector search finds rows by meaning rather than exact word matches. Store a vector embedding for each row and query for the rows closest to a target embedding. Vector queries run on PostgreSQL with the [pgvector](https://github.com/pgvector/pgvector) extension, MariaDB 11.7 or later, and SurrealDB.
 
 With the [AI SDK](ai.md#querying-embeddings) (`ai` feature) enabled, you can pass a plain string directly to `db::vector` when inserting rows, and Laravel generates the embedding automatically before running the query:
 
@@ -839,6 +839,8 @@ db::table("archived_users").insert_using(["user_id", "email"], inactive).await?;
 <a name="upserts"></a>
 ### Upserts
 
+On SurrealDB, create the unique index before calling `upsert`. The driver checks the specified key against the existing record before applying `ON DUPLICATE KEY UPDATE`. A collision on a different unique key fails the write.
+
 The `upsert` method inserts rows that do not yet exist and updates matching rows that already do. The first argument provides the rows to insert, the second lists the unique columns that identify existing records, and the third lists the columns to update when a matching row is found:
 
 ```rust
@@ -924,6 +926,8 @@ On PostgreSQL, `truncate` also truncates tables with foreign keys that reference
 
 <a name="connections-and-transactions"></a>
 ## Connections and transactions
+
+On [SurrealDB](database.md#surrealdb), use `lock_for_update` inside an interactive transaction. Shared locks, `nowait`, and `skip_locked` return errors. The builder supports inner joins and the subqueries used by model relationships. Outer and cross joins, unions, and `insert_using` require a different query. For graph traversal or a native record range, use a bound [SurrealQL statement](database.md#surrealql) on the same connection.
 
 Queries run against your default database connection unless you select another configured connection with `connection`:
 

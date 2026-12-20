@@ -99,7 +99,7 @@ impl Store {
     pub(crate) async fn add(&self, id: BatchId, members: &[Uuid]) -> Result<Options> {
         let id = id.to_string();
         self.connection
-            .transaction(async |_| {
+            .transaction_with_attempts(database::transaction_attempts(&self.connection), async |_| {
                 let added = count(members.len());
                 let updated = self
                     .batch(&id)
@@ -141,7 +141,7 @@ impl Store {
         joined: &[Uuid],
     ) -> Result<Option<Reached>> {
         self.connection
-            .transaction(async |_| {
+            .transaction_with_attempts(database::transaction_attempts(&self.connection), async |_| {
                 let batch = id.to_string();
                 let member = member.to_string();
                 let mut changed = self.set_status(&batch, &member, "pending", ended).await?;

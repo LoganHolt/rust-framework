@@ -17,6 +17,8 @@ mod pools;
 mod query;
 mod row;
 mod sanitize;
+#[cfg(feature = "database-surrealdb")]
+mod surrealql;
 pub(crate) use laravel_core::db::routing;
 pub mod schema;
 #[doc(hidden)]
@@ -65,6 +67,8 @@ pub use self::diagnostics::{
     Binding, QueryError, QueryInfo, is_check_violation, is_foreign_key_violation, is_lost_connection,
     is_unique_violation,
 };
+#[cfg(feature = "database-surrealdb")]
+pub use self::driver::surreal::live::{LiveAction, LiveError, LiveNotification, LiveQuery};
 pub use self::driver::{DatabaseError, ErrorKind, ServerError};
 pub use self::json::{Json, JsonElement};
 pub use self::literal::Literal;
@@ -82,6 +86,12 @@ pub use self::row::{ColumnIndex, Decode, FromRow, Row};
 pub use self::seeders::{__Seeder, __seed, Seeders};
 pub(crate) use self::temporal::truncate_timestamp;
 pub use self::transaction::Transaction;
+#[cfg(feature = "database-surrealdb")]
+mod record_id;
+#[cfg(feature = "database-surrealdb")]
+pub use self::builder::relate;
+#[cfg(feature = "database-surrealdb")]
+pub use self::record_id::{RecordId, RecordKey};
 pub use self::value::{EncodedJson, Nullable, Value};
 pub use crate::__db_values as values;
 pub use laravel_rust_database_macros::{Embed, FromRow, Json, migrations, query, raw, seeder};
@@ -97,6 +107,9 @@ pub use serde::de::DeserializeOwned as __DeserializeOwned;
 /// [`ConnectionConfig::mariadb`](crate::config::database::ConnectionConfig::mariadb) selects MariaDB.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Driver {
+    /// The native SurrealQL dialect.
+    #[cfg(feature = "database-surrealdb")]
+    SurrealDb,
     /// PostgreSQL.
     Postgres,
     /// MySQL.
@@ -107,9 +120,53 @@ pub enum Driver {
     Sqlite,
 }
 
+/// The four SQL grammars share a compiler. SurrealQL has its own statement
+/// and schema compilers, so it cannot inherit a SQL-only fallback by accident.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SqlDialect {
+    Postgres,
+    MySql,
+    MariaDb,
+    Sqlite,
+}
+
+impl SqlDialect {
+    const fn driver(self) -> Driver {
+        match self {
+            Self::Postgres => Driver::Postgres,
+            Self::MySql => Driver::MySql,
+            Self::MariaDb => Driver::MariaDb,
+            Self::Sqlite => Driver::Sqlite,
+        }
+    }
+}
+
 impl Driver {
+    const fn sql_dialect(self) -> Option<SqlDialect> {
+        match self {
+            Self::Postgres => Some(SqlDialect::Postgres),
+            Self::MySql => Some(SqlDialect::MySql),
+            Self::MariaDb => Some(SqlDialect::MariaDb),
+            Self::Sqlite => Some(SqlDialect::Sqlite),
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb => None,
+        }
+    }
+
+    /// Whether this connection uses the SurrealQL dialect.
+    #[must_use]
+    pub const fn is_surrealdb(self) -> bool {
+        #[cfg(feature = "database-surrealdb")]
+        if matches!(self, Self::SurrealDb) {
+            return true;
+        }
+        false
+    }
+
     pub(crate) const fn name(self) -> &'static str {
         match self {
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb => "SurrealDB",
             Self::Postgres => "PostgreSQL",
             Self::MySql => "MySQL",
             Self::MariaDb => "MariaDB",

@@ -92,6 +92,15 @@ impl Execution {
                     }))
                 };
                 probe.columns = vec![column(ColumnName::Star).into()];
+                // SurrealDB describes one table at a time with INFO FOR TABLE.
+                if self.connection.driver().is_surrealdb() && !select.joins.is_empty() {
+                    let name = qualifiers.join(".");
+                    let source = std::iter::once(&select.from)
+                        .chain(select.joins.iter().map(|j| &j.source))
+                        .find(|source| source.qualifier().as_deref() == Some(name.as_str()))
+                        .ok_or_else(|| crate::error::fail("cannot expand this SurrealDB wildcard"))?;
+                    probe = Select::new(source.clone());
+                }
                 let names = self.query(Statement::Select(&probe)).column_names().await?;
                 expanded.extend(
                     names
@@ -104,17 +113,7 @@ impl Execution {
     }
 
     fn query(&self, statement: Statement<'_>) -> Query<'static> {
-        let sql = match compile(self.connection.driver(), statement) {
-            Ok(sql) => sql,
-            Err(error) => return Query::failed(error.at(self.location)),
-        };
-        let mut query = self.connection.query(AssertSqlSafe(sql.text)).at(self.location);
-        for value in sql.bindings {
-            query = query.bind(value);
-        }
-        if !sql.pending_vectors.is_empty() {
-            query = query.with_pending_vectors(sql.pending_vectors);
-        }
+        let mut query = self.connection.query("").at(self.location).compile(statement);
         if self.use_write_connection {
             query = query.use_write_connection();
         }
@@ -124,7 +123,7 @@ impl Execution {
 }
 
 #[track_caller]
-fn require_row<T>(query: impl Future<Output = Result<Option<T>>>) -> impl Future<Output = Result<T>> {
+pub(super) fn require_row<T>(query: impl Future<Output = Result<Option<T>>>) -> impl Future<Output = Result<T>> {
     let location = Location::caller();
     async move {
         query

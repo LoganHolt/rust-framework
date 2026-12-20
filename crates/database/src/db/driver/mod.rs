@@ -8,7 +8,9 @@ pub(crate) mod options;
 pub(crate) mod postgres;
 #[cfg(feature = "database-sqlite")]
 pub(crate) mod sqlite;
-#[cfg(feature = "database-postgres")]
+#[cfg(feature = "database-surrealdb")]
+pub(crate) mod surreal;
+#[cfg(any(feature = "database-postgres", feature = "database-surrealdb"))]
 pub(crate) mod tls;
 
 #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
@@ -99,6 +101,8 @@ impl ParamKind {
             Value::Decimal(_) => Self::Decimal,
             Value::Json(_) => Self::Json,
             Value::Uuid(_) => Self::Uuid,
+            #[cfg(feature = "database-surrealdb")]
+            Value::RecordId(_) => unreachable!("record IDs are rejected before preparing SQL"),
             Value::Vector(_) => Self::Vector,
         }
     }
@@ -270,6 +274,8 @@ impl<T> StatementCache<T> {
 /// A driver-specific row wrapped by the public [`Row`](crate::db::Row).
 #[derive(Debug)]
 pub(crate) enum DriverRow {
+    #[cfg(feature = "database-surrealdb")]
+    SurrealDb(surreal::SurrealRow),
     #[cfg(feature = "database-postgres")]
     Postgres(postgres::PgRow),
     #[cfg(feature = "database-mysql")]
@@ -280,6 +286,8 @@ pub(crate) enum DriverRow {
 
 /// A live physical connection to one enabled backend.
 pub(crate) enum DriverConn {
+    #[cfg(feature = "database-surrealdb")]
+    SurrealDb(surreal::SurrealConn),
     #[cfg(feature = "database-postgres")]
     Postgres(postgres::PgConn),
     #[cfg(feature = "database-mysql")]
@@ -289,6 +297,19 @@ pub(crate) enum DriverConn {
 }
 
 impl DriverConn {
+    #[cfg(feature = "database-surrealdb")]
+    pub(super) async fn surreal_version(&mut self) -> crate::Result<String> {
+        match self {
+            Self::SurrealDb(conn) => Ok(conn.version().await?),
+            #[cfg(any(
+                feature = "database-postgres",
+                feature = "database-mysql",
+                feature = "database-sqlite"
+            ))]
+            _ => unreachable!("a SurrealDB connection only opens SurrealDB sessions"),
+        }
+    }
+
     // Lifecycle methods (`connect`, `ping`, `close`, `execute_simple`) erase deep driver futures
     // (especially `mysql_async`) so `Connection::begin` and `Transaction` stay under rustc's default
     // recursion limit (`tests/future_depth.rs`). Query methods stay unboxed because `Query::run_op`
@@ -299,6 +320,10 @@ impl DriverConn {
     ) -> BoxFuture<'a, Result<Self, DatabaseError>> {
         Box::pin(async move {
             match options {
+                #[cfg(feature = "database-surrealdb")]
+                DriverOptions::SurrealDb(options) => surreal::SurrealConn::connect(options, deadline)
+                    .await
+                    .map(Self::SurrealDb),
                 #[cfg(feature = "database-postgres")]
                 DriverOptions::Postgres(options) => {
                     postgres::PgConn::connect(options, deadline).await.map(Self::Postgres)
@@ -319,13 +344,19 @@ impl DriverConn {
         match self {
             #[cfg(feature = "database-sqlite")]
             Self::Sqlite(conn) => conn.is_read_only(),
-            #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+            #[cfg(any(
+                feature = "database-postgres",
+                feature = "database-mysql",
+                feature = "database-surrealdb"
+            ))]
             _ => false,
         }
     }
 
     pub(crate) fn is_closed(&self) -> bool {
         match self {
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb(conn) => conn.is_closed(),
             #[cfg(feature = "database-postgres")]
             Self::Postgres(conn) => conn.is_closed(),
             #[cfg(feature = "database-mysql")]
@@ -338,6 +369,8 @@ impl DriverConn {
     pub(crate) fn ping(&mut self) -> BoxFuture<'_, Result<(), DatabaseError>> {
         Box::pin(async move {
             match self {
+                #[cfg(feature = "database-surrealdb")]
+                Self::SurrealDb(conn) => conn.ping().await,
                 #[cfg(feature = "database-postgres")]
                 Self::Postgres(conn) => conn.ping().await,
                 #[cfg(feature = "database-mysql")]
@@ -354,6 +387,8 @@ impl DriverConn {
                 return Ok(false);
             }
             match self {
+                #[cfg(feature = "database-surrealdb")]
+                Self::SurrealDb(conn) => Ok(conn.in_transaction()),
                 #[cfg(feature = "database-postgres")]
                 // `SHOW` fails in an aborted transaction without taking a snapshot that would...
                 // prevent the caller from changing the isolation level...
@@ -369,6 +404,8 @@ impl DriverConn {
     pub(crate) fn close(self) -> BoxFuture<'static, ()> {
         Box::pin(async move {
             match self {
+                #[cfg(feature = "database-surrealdb")]
+                Self::SurrealDb(conn) => conn.close().await,
                 #[cfg(feature = "database-postgres")]
                 Self::Postgres(conn) => conn.close().await,
                 #[cfg(feature = "database-mysql")]
@@ -379,9 +416,52 @@ impl DriverConn {
         })
     }
 
+    /// Return whether the session can be checked out again. SQLite may
+    /// already have rolled back the transaction. Closing it on that error
+    /// would destroy a private in-memory database.
+    pub(super) async fn rollback_abandoned(&mut self, deadline: tokio::time::Instant) -> bool {
+        let _ = deadline;
+        match self {
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb(conn) => matches!(
+                tokio::time::timeout_at(deadline, conn.lifecycle(super::transaction::Lifecycle::Rollback)).await,
+                Ok(Ok(_))
+            ),
+            #[cfg(any(
+                feature = "database-mysql",
+                feature = "database-postgres",
+                feature = "database-sqlite"
+            ))]
+            _ => {
+                let _ = self.execute_simple("ROLLBACK").await;
+                true
+            }
+        }
+    }
+
+    pub(super) fn lifecycle<'a>(
+        &'a mut self,
+        command: super::transaction::Lifecycle,
+        sql: &'a str,
+    ) -> BoxFuture<'a, Result<DriverResult, DatabaseError>> {
+        let _ = (sql, command);
+        match self {
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb(conn) => Box::pin(conn.lifecycle(command)),
+            #[cfg(any(
+                feature = "database-mysql",
+                feature = "database-postgres",
+                feature = "database-sqlite"
+            ))]
+            _ => self.execute_simple(sql),
+        }
+    }
+
     pub(crate) fn execute_simple<'a>(&'a mut self, sql: &'a str) -> BoxFuture<'a, Result<DriverResult, DatabaseError>> {
         Box::pin(async move {
             match self {
+                #[cfg(feature = "database-surrealdb")]
+                Self::SurrealDb(conn) => conn.execute(sql, &[], 6).await,
                 #[cfg(feature = "database-postgres")]
                 Self::Postgres(conn) => conn.execute_simple(sql).await,
                 #[cfg(feature = "database-mysql")]
@@ -400,8 +480,10 @@ impl DriverConn {
         persistent: bool,
         in_transaction: bool,
     ) -> Result<Vec<DriverRow>, DatabaseError> {
-        let _ = in_transaction;
+        let _ = (persistent, in_transaction);
         match self {
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb(conn) => conn.rows(sql, params, time_precision).await,
             #[cfg(feature = "database-postgres")]
             Self::Postgres(conn) => conn
                 .query_all(sql, params, time_precision, persistent, in_transaction)
@@ -428,8 +510,13 @@ impl DriverConn {
         persistent: bool,
         in_transaction: bool,
     ) -> Result<Option<DriverRow>, DatabaseError> {
-        let _ = in_transaction;
+        let _ = (persistent, in_transaction);
         match self {
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb(conn) => conn
+                .rows(sql, params, time_precision)
+                .await
+                .map(|rows| rows.into_iter().next()),
             #[cfg(feature = "database-postgres")]
             Self::Postgres(conn) => conn
                 .query_one(sql, params, time_precision, persistent, in_transaction)
@@ -456,8 +543,10 @@ impl DriverConn {
         persistent: bool,
         in_transaction: bool,
     ) -> Result<DriverResult, DatabaseError> {
-        let _ = in_transaction;
+        let _ = (persistent, in_transaction);
         match self {
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb(conn) => conn.execute(sql, params, time_precision).await,
             #[cfg(feature = "database-postgres")]
             Self::Postgres(conn) => {
                 conn.execute(sql, params, time_precision, persistent, in_transaction)
@@ -480,6 +569,8 @@ impl DriverConn {
     ) -> Result<(Vec<DriverRow>, bool), DatabaseError> {
         let _ = in_transaction;
         match self {
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb(conn) => conn.returning(sql, params, time_precision, limit).await,
             #[cfg(feature = "database-postgres")]
             Self::Postgres(conn) => conn
                 .returning(sql, params, time_precision, limit, in_transaction)
@@ -507,6 +598,8 @@ impl DriverConn {
     ) -> Result<Vec<DriverResultSet>, DatabaseError> {
         let _ = in_transaction;
         match self {
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb(conn) => conn.result_sets(sql, params, time_precision).await,
             #[cfg(feature = "database-postgres")]
             Self::Postgres(conn) => conn
                 .query_result_sets(sql, params, time_precision, in_transaction)
@@ -533,6 +626,8 @@ impl DriverConn {
 
     pub(crate) async fn column_names(&mut self, sql: &str) -> Result<Vec<String>, DatabaseError> {
         match self {
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb(conn) => conn.column_names(sql).await,
             #[cfg(feature = "database-postgres")]
             Self::Postgres(conn) => conn.column_names(sql).await,
             #[cfg(feature = "database-mysql")]
@@ -551,6 +646,8 @@ impl DriverConn {
     ) -> Result<BoxStream<'a, Result<DriverRow, DatabaseError>>, DatabaseError> {
         let _ = in_transaction;
         match self {
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb(conn) => conn.query_stream(sql, params, time_precision),
             #[cfg(feature = "database-postgres")]
             Self::Postgres(conn) => conn.query_stream(sql, params, time_precision, in_transaction).await,
             #[cfg(feature = "database-mysql")]

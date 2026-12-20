@@ -20,6 +20,7 @@ doc = false
 database = ["laravel_core/database", "laravel_http/database", "laravel_queue/database"]
 database-mysql = ["database", "laravel_core/database-mysql", "laravel_http/database-mysql", "laravel_queue/database-mysql"]
 database-postgres = ["database", "laravel_core/database-postgres", "laravel_http/database-postgres", "laravel_queue/database-postgres"]
+database-surrealdb = ["database", "laravel_core/database-surrealdb", "laravel_http/database-surrealdb", "laravel_queue/database-surrealdb"]
 database-sqlite = ["database", "laravel_core/database-sqlite", "laravel_http/database-sqlite", "laravel_queue/database-sqlite"]
 inertia = ["laravel_core/inertia", "laravel_http/inertia", "laravel_queue/inertia"]
 s3 = ["dep:aws-config", "dep:aws-smithy-http-client", "laravel_http/s3", "laravel_queue/s3"]

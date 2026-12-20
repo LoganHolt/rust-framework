@@ -21,6 +21,7 @@ inertia = ["laravel_core/inertia", "laravel_database/inertia", "laravel_http/ine
 database = ["laravel_core/database", "laravel_cache/database", "laravel_database/database", "laravel_http/database", "laravel_events/database"]
 database-sqlite = ["database", "laravel_core/database-sqlite", "laravel_cache/database-sqlite", "laravel_database/database-sqlite", "laravel_http/database-sqlite", "laravel_events/database-sqlite"]
 database-postgres = ["database", "laravel_core/database-postgres", "laravel_cache/database-postgres", "laravel_database/database-postgres", "laravel_http/database-postgres", "laravel_events/database-postgres"]
+database-surrealdb = ["database", "laravel_core/database-surrealdb", "laravel_cache/database-surrealdb", "laravel_database/database-surrealdb", "laravel_http/database-surrealdb", "laravel_events/database-surrealdb"]
 database-mysql = ["database", "laravel_core/database-mysql", "laravel_cache/database-mysql", "laravel_database/database-mysql", "laravel_http/database-mysql", "laravel_events/database-mysql"]
 
 [dependencies]

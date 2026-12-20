@@ -10,6 +10,8 @@ use crate::db::{AssertSqlSafe, Connection, Driver};
 /// again.
 pub async fn drop_all(connection: &Connection) -> Result<()> {
     match connection.driver() {
+        #[cfg(feature = "database-surrealdb")]
+        Driver::SurrealDb => super::surreal::drop_all(connection).await,
         Driver::Postgres => drop_postgres(connection).await,
         #[cfg(feature = "database-mysql")]
         Driver::MySql | Driver::MariaDb => drop_mysql(connection).await,
@@ -146,6 +148,8 @@ const POSTGRES_OBJECTS: &str = "\
 #[cfg(any(feature = "database-mysql", feature = "database-sqlite"))]
 async fn objects(connection: &Connection) -> Result<(Vec<String>, Vec<String>)> {
     let sql = match connection.driver() {
+        #[cfg(feature = "database-surrealdb")]
+        Driver::SurrealDb => unreachable!("SurrealDB inspects objects through INFO FOR DB"),
         Driver::Postgres => unreachable!("PostgreSQL drops through `drop_postgres`"),
         Driver::MySql | Driver::MariaDb => {
             "SELECT CONCAT('`', REPLACE(table_name, '`', '``'), '`') AS name, table_type = 'VIEW' AS is_view \

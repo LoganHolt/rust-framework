@@ -74,6 +74,14 @@ impl DatabaseStore {
             .lock_connection
             .as_ref()
             .map_or_else(|| self.connection(), |name| self.database.connection(name))?;
+        if connection.driver().is_surrealdb()
+            && connection.configuration().max_connections == 1
+            && connection.in_transaction()
+        {
+            return Err(crate::error::fail(
+                "the transaction holds the only SurrealDB connection. Set `lock_connection` to a separate database connection or increase `max_connections`",
+            ));
+        }
         Ok(match connection.driver() {
             Driver::Sqlite => connection,
             _ => connection.outside_transaction(),
@@ -203,16 +211,20 @@ impl Store for DatabaseStore {
     }
 
     async fn increment(&self, key: &str, by: i64) -> Result<Option<i64>> {
-        let values = self.values()?.filter(col("key").eq(key));
+        let connection = self.connection()?;
+        let values = connection.table(self.table.as_str()).filter(col("key").eq(key));
+        let surreal = connection.driver().is_surrealdb();
+        let mut retries = 0;
         loop {
-            // A locking read sees the latest committed value inside a transaction, where a snapshot read...
-            // would keep returning the value the update below no longer matches...
-            let row = values
-                .clone()
-                .select(["value", "expiration"])
-                .lock_for_update()
-                .first::<(String, Timestamp)>()
-                .await?;
+            // A locking read on SQL sees the latest committed value. SurrealDB
+            // uses a snapshot, so compare both the value and its lifetime on the writer.
+            let read = values.clone().select(["value", "expiration"]);
+            let read = if surreal {
+                read.use_write_connection()
+            } else {
+                read.lock_for_update()
+            };
+            let row = read.first::<(String, Timestamp)>().await?;
             let Some((current, expires)) = row else {
                 return Ok(None);
             };
@@ -225,13 +237,22 @@ impl Store for DatabaseStore {
                 return Ok(Some(value));
             }
 
-            let updated = values
-                .clone()
-                .filter(col("value").eq(current))
-                .update(values! { value: value.to_string() })
-                .await?;
-            if updated > 0 {
+            let mut change = values.clone().filter(col("value").eq(current));
+            if surreal {
+                change = change.filter(col("expiration").eq(expires) & col("expiration").gt(now()));
+            }
+            if change.update(values! { value: value.to_string() }).await? > 0 {
                 return Ok(Some(value));
+            }
+            if surreal {
+                // Don't spin forever against a busy key or the same snapshot.
+                if expires <= now() {
+                    return Ok(None);
+                }
+                retries += 1;
+                if retries >= 64 || connection.in_transaction() {
+                    return Err(crate::error::fail("the cache counter changed while incrementing it"));
+                }
             }
         }
     }

@@ -920,7 +920,7 @@ async fn execution_contract(db: Connection) -> laravel::Result<()> {
         }
         _ => assert_eq!(
             db.schema().types().await.unwrap_err().to_string(),
-            "only PostgreSQL has user-defined types"
+            "this driver does not support user-defined types"
         ),
     }
 

@@ -745,7 +745,7 @@ app.post("/checkout")
 <a name="testing-the-database"></a>
 ## Testing the database
 
-Tests that create users or place orders need a migrated database isolated from other tests. Laravel gives each test its own database copy and rolls back all writes automatically when the test finishes.
+Tests that create users or place orders need a migrated database isolated from other tests. Laravel isolates each test so that its data is discarded when the test finishes.
 
 <a name="refreshing-the-database"></a>
 ### Refreshing the database
@@ -763,7 +763,7 @@ pub fn configure() -> ApplicationBuilder {
 }
 ```
 
-Each test borrows a numbered copy of that database (`laravel_test_1`, for example) that no other running test uses, so tests run in parallel. Laravel creates the copies on PostgreSQL and MySQL, so the database user needs permission to create databases.
+On PostgreSQL and MySQL, each test borrows a numbered copy of that database (`laravel_test_1`, for example) that no other running test uses, so tests run in parallel. Laravel creates the copies on PostgreSQL and MySQL, so the database user needs permission to create databases.
 
 The copies stay between test runs, so your tests don't wait for the migrations every time. When you change your application's code, including a migration or a schema file, Laravel rebuilds the copies. Changing only your tests doesn't. To rebuild the copies anyway (for example, after editing a file that a migration reads), touch a source file before you run your tests:
 
@@ -771,13 +771,15 @@ The copies stay between test runs, so your tests don't wait for the migrations e
 touch src/app.rs && cargo test
 ```
 
-Each test runs in a transaction that's never committed, so its changes disappear when the test ends. Keep these differences in mind:
+On the SQL drivers, each test runs in a transaction that Laravel rolls back. Keep these differences in mind.
 
 - Auto-increment IDs keep counting from one test to the next, because a rollback doesn't reset them. Assert the IDs that your application returns, not fixed ones like `1`.
 - Create tables in migrations, not in tests. On MySQL, a statement like `CREATE TABLE` commits the transaction.
 - Rows that a test writes aren't visible to other processes, such as a queue worker you started yourself.
 
 If your application has hundreds of migrations, rebuilding the copies can take a while. To build them faster, [squash your migrations](migrations.md#squashing-migrations) into a schema file. Laravel loads the file into each copy, then runs only the migrations you've added since.
+
+For [SurrealDB](database.md#surrealdb), enable `database-surrealdb-mem` in your dev dependencies and call `refresh_database` as usual. Laravel creates an isolated in-memory store for each test connection, including secondary connections. It applies the schema and runs any remaining migrations on the default connection. You can test a real commit, including after-commit work. The next test starts with a fresh store. This requires no server or Cloud credentials.
 
 To give a test the rows it needs, create them with [`create!`](models.md#creating-models) (shown in [Acting as a user](#acting-as-a-user)) or with [model factories](factories.md).
 

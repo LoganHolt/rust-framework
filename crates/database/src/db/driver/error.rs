@@ -76,7 +76,8 @@ impl From<std::io::Error> for DatabaseError {
 pub struct ServerError {
     /// The database's error message.
     pub message: String,
-    /// SQLSTATE (PostgreSQL, MySQL, MariaDB) or extended numeric code string (SQLite).
+    /// SQLSTATE (PostgreSQL, MySQL, MariaDB), extended numeric code (SQLite),
+    /// or structured error kind or conflict code (SurrealDB).
     pub code: Option<String>,
     /// Numeric error number on MySQL and MariaDB.
     pub mysql_errno: Option<u16>,
@@ -207,6 +208,8 @@ impl DatabaseError {
             return false;
         };
         match driver {
+            #[cfg(feature = "database-surrealdb")]
+            Driver::SurrealDb => server.kind == ErrorKind::SerializationFailure,
             Driver::Postgres => matches!(server.kind, ErrorKind::Deadlock | ErrorKind::SerializationFailure),
             Driver::MySql | Driver::MariaDb => {
                 matches!(server.mysql_errno, Some(1020 | 1205 | 1213))
@@ -221,13 +224,15 @@ impl DatabaseError {
             Driver::MySql | Driver::MariaDb => self
                 .as_server_error()
                 .is_some_and(|server| matches!(server.mysql_errno, Some(1020 | 1206 | 1213))),
+            #[cfg(feature = "database-surrealdb")]
+            Driver::SurrealDb => self.is_retryable(driver),
             Driver::Postgres | Driver::Sqlite => false,
         }
     }
 
     #[must_use]
     pub(crate) fn aborts_transaction_scope(&self, driver: Driver) -> bool {
-        matches!(driver, Driver::Postgres) && self.as_server_error().is_some()
+        (matches!(driver, Driver::Postgres) || driver.is_surrealdb()) && self.as_server_error().is_some()
     }
 
     #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
@@ -237,6 +242,8 @@ impl DatabaseError {
             return false;
         };
         match driver {
+            #[cfg(feature = "database-surrealdb")]
+            Driver::SurrealDb => server.code.as_deref() == Some("NotFound::Database"),
             Driver::Postgres => server.code.as_deref() == Some("3D000"),
             Driver::MySql | Driver::MariaDb => server.mysql_errno == Some(1049),
             Driver::Sqlite => false,

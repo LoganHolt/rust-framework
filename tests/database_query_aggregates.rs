@@ -223,13 +223,15 @@ async fn union_aggregates_read_joined_columns_by_position(app: Application) -> l
 }
 
 on_each_database! {
+    count_reads_the_rows_a_query_with_having_but_no_grouping_returns => "laravel_aggregates_having",
     joined_aggregates_resolve_sources_and_aliases => "laravel_agg_join_alias",
     duplicate_column_names_do_not_change_aggregate_rows => "laravel_agg_duplicate",
     limited_joined_models_aggregate_their_own_columns => "laravel_agg_join_model",
-    union_aggregates_read_joined_columns_by_position => "laravel_agg_union_position",
-    count_reads_the_rows_a_query_with_having_but_no_grouping_returns => "laravel_aggregates_having",
     aggregates_of_derived_queries_read_qualified_columns_inside_expressions => "laravel_aggregates_derived",
+    queries_order_by_a_subquerys_value => "laravel_aggregates_subquery_order",
+
+    @sql_only
+    union_aggregates_read_joined_columns_by_position => "laravel_agg_union_position",
     aggregates_of_a_union_read_its_rows_when_its_first_query_is_grouped => "laravel_aggregates_union",
     aggregates_of_a_union_read_columns_any_member_qualifies => "laravel_aggregates_union_qualified",
-    queries_order_by_a_subquerys_value => "laravel_aggregates_subquery_order",
 }

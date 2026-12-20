@@ -1,11 +1,15 @@
 //! Queries you build clause by clause, which compile to an [`Query`](crate::db::Query) for
 //! the connection's driver.
 
-mod compile;
+pub(super) mod compile;
 mod execute;
 mod expr;
 mod internals;
 mod model;
+#[cfg(feature = "database-surrealdb")]
+mod relate;
+#[cfg(feature = "database-surrealdb")]
+pub use relate::relate;
 
 use std::fmt;
 use std::marker::PhantomData;

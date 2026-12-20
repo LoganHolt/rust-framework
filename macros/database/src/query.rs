@@ -46,6 +46,7 @@ enum State {
 
 pub fn expand(input: Input) -> syn::Result<TokenStream> {
     let parts = parse_template(&input.sql)?;
+    let expands_rows = parts.iter().any(|part| matches!(part, Part::Spread(_, Some(_))));
     let start = input.connection.map_or_else(
         || quote! { ::laravel::db::__query_default_connection() },
         |connection| quote! { (#connection).query("") },
@@ -97,7 +98,7 @@ pub fn expand(input: Input) -> syn::Result<TokenStream> {
         let mut #sql = ::std::string::String::new();
         let mut #empty = false;
         #(#steps)*
-        #query.__finish_template(::laravel::db::AssertSqlSafe(#sql), #empty)
+        #query.__finish_template(::laravel::db::AssertSqlSafe(#sql), #empty, #expands_rows)
     }})
 }
 
@@ -192,7 +193,14 @@ fn parse_template(literal: &LitStr) -> syn::Result<Vec<Part>> {
         let mut consumed = ch.len_utf8();
         match &mut state {
             State::Sql => {
-                if remaining.starts_with("--") || is_hash_comment(remaining) {
+                // A leading SurrealQL line comment is unambiguous. Infix
+                // `//` can be an SQL operator, so check captures there once
+                // the connection's grammar is known.
+                if remaining.starts_with("--")
+                    || is_hash_comment(remaining)
+                    || (remaining.starts_with("//")
+                        && text[..offset].rsplit('\n').next().is_none_or(|s| s.trim().is_empty()))
+                {
                     state = State::LineComment;
                 } else if remaining.starts_with("/*") {
                     state = State::BlockComment(1);

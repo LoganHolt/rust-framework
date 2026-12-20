@@ -58,6 +58,9 @@ pub enum Value<'a> {
     Uuid(Option<Uuid>),
     /// A ULID stored as text.
     Ulid(Option<Ulid>),
+    /// A table-qualified SurrealDB record identity or `NONE`.
+    #[cfg(feature = "database-surrealdb")]
+    RecordId(Option<Box<super::RecordId>>),
     /// A vector embedding or SQL NULL, on PostgreSQL with pgvector and on MariaDB 11.7 or later.
     Vector(Option<Cow<'a, [f32]>>),
 }
@@ -104,6 +107,8 @@ impl Value<'_> {
             Self::Json(value) => Value::Json(value),
             Self::Uuid(value) => Value::Uuid(value),
             Self::Ulid(value) => Value::Ulid(value),
+            #[cfg(feature = "database-surrealdb")]
+            Self::RecordId(value) => Value::RecordId(value),
             Self::Vector(value) => Value::Vector(value.map(|value| Cow::Owned(value.into_owned()))),
         }
     }
@@ -127,6 +132,8 @@ impl Value<'_> {
             Self::Json(value) => value.is_none(),
             Self::Uuid(value) => value.is_none(),
             Self::Ulid(value) => value.is_none(),
+            #[cfg(feature = "database-surrealdb")]
+            Self::RecordId(value) => value.is_none(),
             Self::Vector(value) => value.is_none(),
         }
     }
@@ -173,6 +180,8 @@ impl Value<'_> {
             Self::Json(Some(EncodedJson(json))) => return json.clone().map_err(crate::Error::from),
             Self::Uuid(value) => serde_json::to_value(value),
             Self::Ulid(value) => serde_json::to_value(value),
+            #[cfg(feature = "database-surrealdb")]
+            Self::RecordId(value) => serde_json::to_value(value),
             Self::Vector(value) => serde_json::to_value(value),
         };
 

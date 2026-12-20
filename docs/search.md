@@ -18,6 +18,7 @@
     - [Embedding your models](#embedding-your-models)
     - [Searching by meaning](#searching-by-meaning)
     - [Hybrid search](#hybrid-search)
+    - [Indexed hybrid search on SurrealDB](#surrealdb-hybrid-search)
     - [Letting the engine embed](#letting-the-engine-embed)
 - [Keeping the index in sync](#keeping-the-index-in-sync)
     - [Queueing syncs](#queueing-syncs)
@@ -89,7 +90,7 @@ Laravel reads your search settings from environment variables. The defaults work
 <a name="search-engines"></a>
 ### Search engines
 
-The `database` engine searches PostgreSQL, MySQL, MariaDB, and SQLite directly and needs no extra environment variables. When you want to disable indexing and searching (for example, on a staging server that shares production's database), set `SEARCH_ENGINE=discard`. The `discard` engine stores nothing, finds nothing, and never calls your [embedder](#embedding-your-models).
+The `database` engine searches PostgreSQL, MySQL, MariaDB, SQLite, and [SurrealDB](database.md#surrealdb) directly and needs no extra environment variables. When you want to disable indexing and searching (for example, on a staging server that shares production's database), set `SEARCH_ENGINE=discard`. The `discard` engine stores nothing, finds nothing, and never calls your [embedder](#embedding-your-models).
 
 To use a dedicated search service, set `SEARCH_ENGINE` along with that service's credentials in your `.env` file.
 
@@ -268,12 +269,14 @@ impl Searchable for User {}
 
 Dedicated engines treat `prefix` and `full_text` the same as `#[search]`, because they already handle tokenization, prefix matching, and full-text indexing automatically.
 
-A `full_text` field requires a full-text index on PostgreSQL, MySQL, and MariaDB. Create it in the table's migration with [`table.full_text`](schema.md#creating-indexes):
+A `full_text` field requires a full-text index on PostgreSQL, MySQL, MariaDB, and SurrealDB. Create it in the table's migration with [`table.full_text`](schema.md#creating-indexes):
 
 ```rust
 table.text("body");
 table.full_text(["body"]);
 ```
+
+On SurrealDB, call `table.full_text` once per field. Each index uses a lowercase analyzer, BM25 ranking, and highlights. A search across several fields matches any of them and adds their relevance scores. Use a native migration if you need a custom analyzer. For a query that needs highlighting or graph traversal, you can pass [SurrealQL](database.md#surrealql) to `db::query!` on the model's connection.
 
 <a name="meilisearch-and-typesense"></a>
 #### Meilisearch and Typesense
@@ -572,10 +575,12 @@ impl Searchable for Post {}
 How Laravel stores those vectors depends on your search engine:
 
 - **Meilisearch, Typesense, and Turbopuffer** store each model's embedding directly in the search index alongside its other fields, so your database table needs no `embedding` column. After adding `embedding(...)`, run `search:index` (on Meilisearch and Typesense) so the index includes the vector field, then run [`search:import`](#importing-and-flushing) to embed existing rows.
-- **`database`** stores each model's embedding in a vector column named `embedding` on the model's table (supported on PostgreSQL with pgvector and MariaDB 11.7+).
+- **`database`** stores each model's embedding in a vector column named `embedding` on the model's table (supported on PostgreSQL with pgvector, MariaDB 11.7+, and SurrealDB).
 
 <a name="storing-embeddings-in-your-database"></a>
 #### Storing embeddings in your database
+
+On SurrealDB, the database engine computes cosine distance for rows with an embedding. Hybrid search uses Laravel's configured weights. For approximate nearest neighbors, see [indexed hybrid search](#surrealdb-hybrid-search).
 
 If you're using the `database` engine, add a nullable `embedding` vector column with the same number of dimensions in a migration. Your model struct doesn't need a field for it:
 
@@ -687,6 +692,37 @@ let posts = Post::search(terms)
 `min_similarity` sets the minimum similarity for the semantic half of a hybrid search, so a post that matches neither the reader's words nor their meaning never appears.
 
 Each engine merges the two rankings its own way, so the same search may order posts differently on each.
+
+<a name="surrealdb-hybrid-search"></a>
+### Indexed hybrid search on SurrealDB
+
+For a large collection of documents, you can ask SurrealDB to combine two short lists of candidates in one request. This example uses a full-text index on `title` and a [vector index](schema.md#vector-columns) on `embedding`. Pass a vector with the same number of dimensions as the index.
+
+```rust
+use laravel::db::{self, RecordId, Vector};
+
+#[derive(db::FromRow)]
+pub struct Hit {
+    pub id: RecordId,
+    pub rrf_score: f64,
+}
+
+pub async fn find_documents(terms: &str, embedding: Vector) -> laravel::Result<Vec<Hit>> {
+    db::query!(
+        "LET $text = SELECT id, search::score(0) AS score FROM documents
+            WHERE published AND title @0@ {terms}
+            ORDER BY score DESC, id LIMIT 20;
+         LET $nearest = SELECT id, vector::distance::knn() AS distance FROM documents
+            WHERE published AND embedding <|20,100|> {embedding}
+            ORDER BY distance, id;
+         RETURN search::rrf([$text, $nearest], 10, 60)"
+    )
+    .select_as()
+    .await
+}
+```
+
+The vector query asks for 20 neighbors with a search breadth of 100. [Reciprocal rank fusion](https://surrealdb.com/docs/reference/query-language/functions/database-functions/search) uses the position of each document in both lists to return up to 10 hits. Apply visibility filters to both queries before ranking. Raw queries bypass model scopes, so include any constraints your model normally applies.
 
 <a name="letting-the-engine-embed"></a>
 ### Letting the engine embed

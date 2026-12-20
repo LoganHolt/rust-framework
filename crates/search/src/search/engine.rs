@@ -576,14 +576,13 @@ pub(crate) mod database {
     /// Fail unless the database of `base` compares vectors, for a search of `M` as `what`
     /// describes.
     pub(crate) fn compares_vectors<M: Searchable>(base: &Builder<M>, what: &str) -> Result<()> {
-        let database = match base.driver()? {
-            Driver::Postgres | Driver::MariaDb => return Ok(()),
-            Driver::MySql => "MySQL",
-            Driver::Sqlite => "SQLite",
-        };
+        let database = base.driver()?;
+        if database.is_surrealdb() || matches!(database, Driver::Postgres | Driver::MariaDb) {
+            return Ok(());
+        }
 
         Err(crate::error::fail(format!(
-            "the `database` engine runs a {what} of `{}` on PostgreSQL with pgvector and on MariaDB 11.7 or later, \
+            "the `database` engine runs a {what} of `{}` on PostgreSQL with pgvector, MariaDB 11.7 or later, or SurrealDB, \
              but the database is {database}; use one of them, or set `SEARCH_ENGINE` to an engine that keeps an \
              index",
             M::META.name

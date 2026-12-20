@@ -92,8 +92,11 @@ impl Connection {
 /// Escape a primitive as SQL for `driver`, where SQL can't take a parameter, such as in DDL.
 pub(crate) fn escape(driver: Driver, literal: Literal<'_>) -> Result<SqlStr> {
     let sql = match literal {
+        Literal::Null if driver.is_surrealdb() => "NONE".into(),
         Literal::Null => "NULL".into(),
         Literal::Boolean(value) => match driver {
+            #[cfg(feature = "database-surrealdb")]
+            Driver::SurrealDb => value.to_string(),
             Driver::Postgres => if value { "TRUE" } else { "FALSE" }.into(),
             Driver::MySql | Driver::MariaDb | Driver::Sqlite => if value { "1" } else { "0" }.into(),
         },
@@ -111,6 +114,10 @@ pub(crate) fn escape(driver: Driver, literal: Literal<'_>) -> Result<SqlStr> {
                 ));
             }
             match driver {
+                #[cfg(feature = "database-surrealdb")]
+                Driver::SurrealDb => {
+                    surrealdb::types::ToSql::to_sql(&surrealdb::types::Value::String(value.to_string()))
+                }
                 // An introducer, unlike `CONVERT`, takes the collation of the column it's compared with...
                 Driver::MySql | Driver::MariaDb => format!("_utf8mb4 X'{}'", hex::encode(value.as_bytes())),
                 Driver::Postgres => format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''")),
@@ -118,8 +125,12 @@ pub(crate) fn escape(driver: Driver, literal: Literal<'_>) -> Result<SqlStr> {
             }
         }
         Literal::Binary(value) => {
-            let hex = hex::encode(value);
+            let hex = hex::encode(&value);
             match driver {
+                #[cfg(feature = "database-surrealdb")]
+                Driver::SurrealDb => {
+                    surrealdb::types::ToSql::to_sql(&surrealdb::types::Value::Bytes(value.to_vec().into()))
+                }
                 Driver::Postgres => format!("E'\\\\x{hex}'::pg_catalog.bytea"),
                 Driver::MySql | Driver::MariaDb | Driver::Sqlite => format!("X'{hex}'"),
             }

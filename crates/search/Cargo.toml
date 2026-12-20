@@ -20,6 +20,7 @@ doc = false
 # The search engines read and write through `laravel::db`, which needs a database driver to compile.
 database-mysql = ["laravel_core/database-mysql", "laravel_cache/database-mysql", "laravel_database/database-mysql", "laravel_events/database-mysql", "laravel_queue/database-mysql"]
 database-postgres = ["laravel_core/database-postgres", "laravel_cache/database-postgres", "laravel_database/database-postgres", "laravel_events/database-postgres", "laravel_queue/database-postgres"]
+database-surrealdb = ["laravel_core/database-surrealdb", "laravel_cache/database-surrealdb", "laravel_database/database-surrealdb", "laravel_events/database-surrealdb", "laravel_queue/database-surrealdb"]
 database-sqlite = ["laravel_core/database-sqlite", "laravel_cache/database-sqlite", "laravel_database/database-sqlite", "laravel_events/database-sqlite", "laravel_queue/database-sqlite"]
 
 [dependencies]
