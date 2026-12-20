@@ -229,7 +229,7 @@ async fn dump_sqlite(connection: &Connection, migration_data: bool) -> Result<Ve
         let name: String = row.try_get("name")?;
         for quote in ['\'', '"'] {
             let pattern = format!(
-                r"(?m)^CREATE TABLE IF NOT EXISTS {quote}{}{quote}[^;]*;\r?\n",
+                r"(?m)^CREATE TABLE (?:IF NOT EXISTS )?{quote}{}{quote}[^;]*;\r?\n",
                 regex::escape(&name)
             );
             schema = regex::Regex::new(&pattern)
