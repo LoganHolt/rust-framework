@@ -240,6 +240,7 @@ fn column_types_compile_for_mysql_and_mariadb() {
     assert_eq!(sql(&mariadb().schema().create("types", types)), expected("uuid"));
 }
 
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
 fn added_columns(table: &mut Blueprint) {
     table
         .string("nickname")
@@ -318,6 +319,7 @@ fn column_modifiers_compile_for_postgres() {
     );
 }
 
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
 fn changed_columns(table: &mut Blueprint) {
     table.string("name").length(50).nullable().instant().change();
     table.integer("votes").default(5).comment("Up minus down").change();
@@ -373,6 +375,7 @@ fn changing_columns_compiles_for_mysql_and_mariadb() {
     assert_eq!(sql(&mariadb().schema().alter("users", changed_columns)), expected);
 }
 
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
 fn dropped(table: &mut Blueprint) {
     table.rename_column("bio", "about");
     table
@@ -492,6 +495,7 @@ fn sqlite_rebuilds_a_table_from_its_definition_when_it_runs() {
     );
 }
 
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
 fn keys(table: &mut Blueprint) {
     table
         .unique("email")

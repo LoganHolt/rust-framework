@@ -1773,6 +1773,7 @@ impl Hooks for Contestant {
 
 /// Inside a transaction, `first_or_create` loses a race with a row another connection commits
 /// between its lookup and its insert, and returns that row.
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
 async fn first_or_create_race(url: String) -> laravel::Result<()> {
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))

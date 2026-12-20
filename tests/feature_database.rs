@@ -11,9 +11,9 @@ use laravel::http::Json;
 use laravel::testing::{InteractsWithDatabase, MakesConsoleRequests, MakesHttpRequests};
 use serde_json::json;
 
-use crate::feature::{
-    ButtonColor, Customer, Member, configure, customer, new_api, purchase_button, resolutions, ticket,
-};
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+use crate::feature::ticket;
+use crate::feature::{ButtonColor, Customer, Member, configure, customer, new_api, purchase_button, resolutions};
 
 fn app() -> Application {
     app_on("sqlite::memory:")

@@ -12,6 +12,7 @@ use laravel::queue::{Attempt, JobId, QueueSizes, job};
 use laravel::rate_limit::{self, Limit};
 use laravel::testing::{MakesConsoleRequests, TestCommandResult};
 use laravel::time::{Timestamp, ToSpan};
+#[cfg(feature = "database-sqlite")]
 use serde_json::json;
 
 use crate::queue::Records;
@@ -355,6 +356,7 @@ async fn records(app: &Application) -> Vec<String> {
     app.resolve::<Records>().await.all()
 }
 
+#[cfg(feature = "database-sqlite")]
 async fn reported(app: &Application) -> Vec<String> {
     app.resolve::<Reported>().await.0.all()
 }
@@ -1586,6 +1588,7 @@ mod sqlite {
     }
 }
 
+#[cfg(feature = "database-sqlite")]
 async fn serve(app: &Application, options: &str) -> TestCommandResult {
     tokio::time::timeout(Duration::from_secs(30), app.command(&format!("queue:work {options}")))
         .await
