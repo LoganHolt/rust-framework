@@ -42,23 +42,9 @@ pub(super) async fn run(connection: &Connection, location: &'static Location<'st
     }
     batch.push_str("COMMIT TRANSACTION;");
     let sql = AssertSqlSafe(batch).into_sql_str();
-    let (attempts, retryable) = connection.retry_policy(12);
-    let mut attempt = 1;
-    loop {
-        match connection.query(sql.clone()).at(location).statement().await {
-            Err(error) if attempt < attempts && retryable(&error) => {
-                // Stagger builders that otherwise collide again on every attempt.
-                let window = 4_u32 << attempt.min(7);
-                let delay = 1 + getrandom::u32().unwrap_or(window / 2) % window;
-                tokio::time::sleep(std::time::Duration::from_millis(delay.into())).await;
-                attempt += 1;
-            }
-            result => {
-                result?;
-                break;
-            }
-        }
-    }
+    connection
+        .retry_transaction(12, || connection.query(sql.clone()).at(location).statement())
+        .await?;
     // From here on the definitions are committed. Never replay them if
     // polling fails or an online build encounters an invalid row.
     for build in builds {

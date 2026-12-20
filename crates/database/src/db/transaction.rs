@@ -116,29 +116,35 @@ where
     }
 }
 
-pub(super) async fn run<T, F, BeginFuture>(
-    attempts: u32,
-    mut begin: impl FnMut() -> BeginFuture,
-    callback: F,
-    retryable: impl Fn(&Error) -> bool,
-) -> Result<T>
-where
-    BeginFuture: Future<Output = Result<Transaction<'static>>>,
-    F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T> + Clone,
-{
-    if attempts == 0 {
-        return Err(crate::error::fail("transaction attempts must be positive"));
-    }
-    for attempt in 1..=attempts {
-        match run_once(begin(), callback.clone()).await {
-            Err(error) if attempt < attempts && retryable(&error) => {}
-            result => return result,
-        }
-    }
-    unreachable!("positive attempt count returns on its final attempt")
-}
-
 impl Connection {
+    /// Retry a complete transaction only after a confirmed abort. The previous
+    /// attempt has released its connection before we wait for the next one.
+    pub(super) async fn retry_transaction<T, F>(&self, attempts: u32, mut run: impl FnMut() -> F) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        if attempts == 0 {
+            return Err(crate::error::fail("transaction attempts must be positive"));
+        }
+        let (attempts, retryable) = self.retry_policy(attempts);
+        for attempt in 1..=attempts {
+            match run().await {
+                Err(error) if attempt < attempts && retryable(&error) => {
+                    // Workers reading the same queue head can collide on every
+                    // snapshot. Give each one a different, bounded delay.
+                    #[cfg(feature = "database-surrealdb")]
+                    if self.driver().is_surrealdb() {
+                        let window = 4_u32 << attempt.min(7);
+                        let delay = 1 + getrandom::u32().unwrap_or(window / 2) % window;
+                        tokio::time::sleep(std::time::Duration::from_millis(delay.into())).await;
+                    }
+                }
+                result => return result,
+            }
+        }
+        unreachable!("positive attempt count returns on its final attempt")
+    }
+
     /// Keep a group of writes atomic. Drivers with savepoints can roll back
     /// just this group. Without one, a failed or interrupted group must
     /// prevent the surrounding transaction from committing a partial write.

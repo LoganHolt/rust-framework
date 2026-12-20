@@ -254,8 +254,10 @@ impl Connection {
     where
         F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T> + Clone,
     {
-        let (attempts, retryable) = self.retry_policy(attempts);
-        super::transaction::run(attempts, || self.begin(), callback, retryable).await
+        self.retry_transaction(attempts, move || {
+            super::transaction::run_once(self.begin(), callback.clone())
+        })
+        .await
     }
 
     /// Send this connection's reads to the writer for the rest of the current request or command.

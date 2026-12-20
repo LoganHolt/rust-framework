@@ -155,11 +155,13 @@ impl Table {
     }
 
     async fn reserve(&self, connection: &Connection, queue: &str) -> Result<Option<Reserved>> {
-        let now = system_timestamp();
         let driver = connection.driver();
         if driver.is_surrealdb() {
-            self.reserve_surreal(connection, queue, now).await
-        } else if matches!(driver, DatabaseDriver::MySql | DatabaseDriver::MariaDb) {
+            return self.reserve_surreal(connection, queue).await;
+        }
+
+        let now = system_timestamp();
+        if matches!(driver, DatabaseDriver::MySql | DatabaseDriver::MariaDb) {
             self.reserve_locked(connection, queue, now).await
         } else {
             self.reserve_returning(queue, now).await
@@ -168,9 +170,10 @@ impl Table {
 
     // SurrealQL has no SKIP LOCKED. Recheck the candidate and its attempt
     // number during the write. A conflict retries the entire snapshot.
-    async fn reserve_surreal(&self, connection: &Connection, queue: &str, now: Timestamp) -> Result<Option<Reserved>> {
+    async fn reserve_surreal(&self, connection: &Connection, queue: &str) -> Result<Option<Reserved>> {
         connection
             .transaction_with_attempts(transaction_attempts(connection), async |_| {
+                let now = system_timestamp();
                 let row: Option<(i64, String, String, i64)> = self
                     .0
                     .clone()

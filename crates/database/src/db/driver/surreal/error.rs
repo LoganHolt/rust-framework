@@ -122,3 +122,32 @@ pub(super) fn check(results: &mut surrealdb::IndexedResults) -> Result<usize, Da
     }
     Ok(count)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::database::{ConnectionConfig, Database};
+    use crate::db::DatabaseManager;
+    use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn conflicts_wait_between_attempts_and_stop_at_the_limit() -> crate::Result<()> {
+        let db = DatabaseManager::new(&Database::default(), std::env::temp_dir())
+            .connect(ConnectionConfig::new("surreal://dev@localhost/library/test"))?;
+        let mut started = Vec::new();
+        let error = db
+            .retry_transaction(3, || {
+                started.push(Instant::now());
+                let conflict = surrealdb::Error::query("conflict".into(), QueryError::TransactionConflict);
+                std::future::ready(Err::<(), _>(DatabaseError::from(conflict).into()))
+            })
+            .await
+            .unwrap_err();
+
+        assert!(error.downcast_ref::<DatabaseError>().unwrap().is_retryable(db.driver()));
+        assert_eq!(started.len(), 3);
+        assert!(started.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(started[2], Instant::now());
+        Ok(())
+    }
+}
