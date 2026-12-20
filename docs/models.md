@@ -149,7 +149,7 @@ Laravel determines how new primary keys are generated from the key field's type.
 | `String` | Must be provided explicitly when creating the model |
 | `db::RecordId` | Provide a table and an integer, string, or UUID key on [SurrealDB](database.md#surrealdb) |
 
-For a SurrealDB model with an ordinary `id` field, Laravel uses the model's table to build the full record ID. For example, `Book::find(42)` looks up `books:42`. Numeric keys must fit in an `i64`. A native UUID and its text representation are distinct keys. ULIDs use string keys.
+For a [SurrealDB model](database.md#surrealdb-books) with an ordinary `id` field, Laravel uses the model's table to build the full record ID. For example, `Book::find(42)` looks up `books:42`. Numeric keys must fit in an `i64`. A native UUID and its text representation are distinct keys. ULIDs use string keys.
 
 On SurrealDB, `first_or_create`, `update_or_create` and grouped creates join the current transaction. If a grouped write fails, the whole transaction must roll back because SurrealDB has no savepoints. Let the error leave the closure. If two writers race to create a record outside a transaction, Laravel checks the writer for the winning record after a unique violation.
 
@@ -911,7 +911,7 @@ pub async fn store(Authenticated(user): Authenticated<User>) -> laravel::Result<
 }
 ```
 
-Each field sets the column of the same name, and any omitted columns receive `NULL` or their database default. Shorthand field syntax works as in standard Rust struct literals, and a [`#[belongs_to]` relationship](model-relationships.md#belongs-to) accepts the related model so `user: &user` populates `user_id`.
+Each field sets the column of the same name, and any omitted columns receive `NULL` or their database default on the SQL drivers. On SurrealDB, an optional field without a default is absent (`NONE`). Shorthand field syntax works as in standard Rust struct literals, and a [`#[belongs_to]` relationship](model-relationships.md#belongs-to) accepts the related model so `user: &user` populates `user_id`.
 
 Each field accepts a value of its column's type or a reference to clone from, along with common conversions: `&str` for `String`, `T` for `Option<T>`, `laravel::now()` for `Timestamp`, and a plain-text password or [`Password`](hashing.md#password-fields) for `PasswordHash`, which Laravel hashes with [`hash::make`](hashing.md) before storing. If a value does not match the column, the compiler error lists the accepted types.
 

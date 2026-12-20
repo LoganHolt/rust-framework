@@ -27,7 +27,7 @@
 <a name="introduction"></a>
 ## Introduction
 
-Every database engine uses slightly different DDL syntax for `CREATE TABLE` and `ALTER TABLE`, so raw schema SQL written for PostgreSQL may fail against the SQLite database used in local tests. Laravel's schema builder lets you define tables, columns, and indexes once in Rust while generating database-specific SQL for PostgreSQL, MySQL, MariaDB, and SQLite.
+Every database engine uses slightly different DDL syntax for `CREATE TABLE` and `ALTER TABLE`, so raw schema SQL written for PostgreSQL may fail against the SQLite database used in local tests. Laravel's schema builder lets you define tables, columns, and indexes once in Rust while generating database-specific SQL for PostgreSQL, MySQL, MariaDB, and SQLite. On [SurrealDB](database.md#surrealdb), the builder generates SurrealQL. Use [record links](#surrealdb-records) for references between tables. The following migration uses a SQL foreign key.
 
 Most schema changes live inside [migrations](migrations.md). You may call `schema()` on the migration's transaction to create or alter tables:
 
@@ -80,14 +80,14 @@ tx.schema()
     .await?;
 ```
 
+On [SurrealDB](database.md#surrealdb), Laravel creates `SCHEMAFULL` tables with `PERMISSIONS NONE`. Set the permissions your record users need in a migration. `table.id()` uses a sequence, nullable fields accept `NONE`, and JSON fields accept [flexible objects, arrays, scalars, and `NULL`](database.md#surrealdb-documents). Use [native migrations](migrations.md#surrealdb-migrations) for type changes and renames, including any backfill for existing records.
+
 <a name="changing-tables"></a>
 ### Changing tables
 
-On [SurrealDB](database.md#surrealdb), Laravel creates `SCHEMAFULL` tables with `PERMISSIONS NONE`. Set the permissions your record users need in a migration. `table.id()` uses a sequence, nullable fields accept `NONE`, and JSON fields accept flexible objects, arrays, scalars, and `NULL`. Use [native migrations](migrations.md) for type changes and renames, including any backfill for existing records.
-
 On SurrealDB, `drop_column` removes indexes that use the column before dropping the field. This requires a `SCHEMAFULL` table at compatibility level 4. On a schemaless table or an older compatibility level, `REMOVE FIELD` can leave existing values in place. Laravel rejects the change so you can write a migration that handles those records explicitly.
 
-To modify an existing table, call `alter` with the table name and a `Blueprint` closure. Defining columns inside `alter` adds them to the table, while methods such as `rename_column` and `drop_column` modify existing columns:
+To modify an existing table, call `alter` with the table name and a `Blueprint` closure. Defining columns inside `alter` adds them to the table. You may also call `drop_column` to remove columns. The following example uses `rename_column`, which is available on the SQL drivers.
 
 ```rust
 tx.schema()
@@ -104,7 +104,9 @@ SQLite cannot perform some alterations in place, such as changing a column type 
 <a name="renaming-and-dropping-tables"></a>
 ### Renaming and dropping tables
 
-Use `rename` to rename an existing table, and `drop` or `drop_if_exists` to remove a table and its data:
+On SurrealDB, renaming a table requires a [data migration](migrations.md#surrealdb-migrations). A record ID includes its table, so copy the records and update any links to them before dropping the original table.
+
+On the SQL drivers, use `rename` to rename an existing table. Use `drop` or `drop_if_exists` to remove a table and its data on any driver.
 
 ```rust
 tx.schema().rename("posts", "articles").await?;
@@ -117,7 +119,7 @@ Calling `drop` returns an error if the table does not exist, while `drop_if_exis
 <a name="table-options"></a>
 ### Table options
 
-You may configure these table options inside `create`. MySQL and MariaDB honor all of them, while other databases ignore options they do not support:
+You may configure these table options inside `create`. MySQL and MariaDB honor all of them. PostgreSQL and SQLite ignore options they don't support. SurrealDB rejects `engine`, `charset`, `collation` and temporary tables.
 
 | Method | Effect |
 | --- | --- |
@@ -125,7 +127,7 @@ You may configure these table options inside `create`. MySQL and MariaDB honor a
 | `table.engine("InnoDB")` | Sets the MySQL and MariaDB storage engine |
 | `table.charset("utf8mb4")` | Sets the MySQL and MariaDB default character set |
 | `table.collation("utf8mb4_unicode_ci")` | Sets the MySQL and MariaDB default collation |
-| `table.comment("Blog posts")` | Adds a comment on PostgreSQL, MySQL, and MariaDB. It works in `alter` too |
+| `table.comment("Blog posts")` | Adds a comment in `create` or `alter` on PostgreSQL, MySQL, and MariaDB. On SurrealDB, set the comment in `create` |
 
 <a name="columns"></a>
 ## Columns
@@ -149,7 +151,7 @@ The schema builder provides methods for adding every common column type to your 
 | `set(name, values)` | A MySQL and MariaDB `set` |
 | `json`, `jsonb` | A JSON document. Only PostgreSQL distinguishes `jsonb` |
 | `date`, `time`, `time_tz` | A calendar date or a time of day. Only PostgreSQL stores the time zone of `time_tz`. SurrealDB rejects `time_tz`. Use `time` for a time of day |
-| `date_time` | A wall-clock date and time without a time zone, such as an appointment at 9:00 wherever it takes place |
+| `date_time` | A wall-clock date and time without a time zone, such as an appointment at 9:00 wherever it takes place. SurrealDB uses `timestamp` |
 | `timestamp` | A moment in time, which Laravel writes in UTC. PostgreSQL uses `timestamp` and MySQL, MariaDB, SQLite, and SurrealDB use `datetime` |
 | `timestamps()` | Nullable `created_at` and `updated_at` timestamps |
 | `soft_deletes()` | A nullable `deleted_at` timestamp |
@@ -159,7 +161,7 @@ The schema builder provides methods for adding every common column type to your 
 | `uuid`, `ulid` | A UUID or ULID |
 | `foreign_id`, `foreign_uuid`, `foreign_ulid` | A key of another table, ready for [a foreign key](#foreign-keys) |
 | `ip_address`, `mac_address` | A network address, stored as text |
-| `geometry`, `geography` | A spatial value. PostgreSQL needs the PostGIS extension |
+| `geometry`, `geography` | A spatial value. PostgreSQL needs the PostGIS extension. SurrealDB uses `geometry` for both |
 | `vector(name, dimensions)` | A fixed-length embedding for [vector columns](#vector-columns) |
 | `morphs`, `uuid_morphs`, `ulid_morphs`, and their `nullable_` forms | `{name}_type` and `{name}_id` columns with an index on both |
 | `remember_token()` | A nullable `remember_token` of 100 characters |
@@ -201,16 +203,16 @@ tx.schema()
 
 | Modifier | Effect |
 | --- | --- |
-| `.nullable()` | Allows NULL |
+| `.nullable()` | Allows `NULL` on the SQL drivers. On SurrealDB, allows `NONE` by wrapping the field type in `option<…>` |
 | `.default(value)` | Sets a column's [default value](#defaults) when omitted on insert |
 | `.use_current()` | Defaults a date or time column to the current time |
 | `.use_current_on_update()` | On MySQL and MariaDB, sets a timestamp to the current time whenever its row changes |
 | `.stored_as(expr)`, `.virtual_as(expr)` | Defines a [generated column](#generated-columns) |
-| `.unsigned()` | Makes an integer unsigned on MySQL and MariaDB |
+| `.unsigned()` | Makes an integer unsigned on MySQL and MariaDB. On SurrealDB, applies to integer fields other than `id` |
 | `.auto_increment()` | Makes an integer auto-incrementing, which also makes it the primary key |
 | `.starting_value(1000)` | Sets the first value of an auto-incrementing column on PostgreSQL, MySQL, MariaDB, and SurrealDB |
 | `.length(n)` | Sets the length of a `string`, `char`, or `binary` column |
-| `.precision(n)` | Sets the fractional digits of seconds for a time column (overriding the connection's [time precision](database.md#time-precision)), or sets the bits of a float |
+| `.precision(n)` | Sets the bits of a float or, on the SQL drivers, overrides the connection's [time precision](database.md#time-precision) for a time column. SurrealDB uses the connection's precision when binding times |
 | `.comment(text)` | Adds a comment on PostgreSQL, MySQL, MariaDB, and SurrealDB |
 | `.charset(name)`, `.collation(name)` | Sets a text column's character set on MySQL and MariaDB, or its collation |
 | `.after(column)`, `.first()` | Places a new column on MySQL and MariaDB |
@@ -273,7 +275,9 @@ tx.schema()
 <a name="changing-columns"></a>
 ### Changing columns
 
-To modify an existing column's type or attributes, redefine it inside `alter` and chain `.change()`:
+On SurrealDB, use a [native field definition and backfill](migrations.md#surrealdb-migrations) for a type change. The builder rejects `change` and `rename_column` on this driver.
+
+On the SQL drivers, you may modify an existing column's type or attributes by redefining it inside `alter` and chaining `.change()`.
 
 ```rust
 tx.schema()
@@ -296,7 +300,7 @@ table.date("birthday").change().using(db::raw!("birthday::date"));
 <a name="renaming-and-dropping-columns"></a>
 ### Renaming and dropping columns
 
-Use `rename_column` and `drop_column` inside `alter` to rename or remove existing columns on a table:
+Use `drop_column` inside `alter` to remove columns from a table. On the SQL drivers, you may also rename a column with `rename_column`. On SurrealDB, [migrate the data](migrations.md#surrealdb-migrations) to the new field before removing the old one.
 
 ```rust
 tx.schema()
@@ -433,7 +437,7 @@ On PostgreSQL and SQLite, all foreign key references must be valid again before 
 <a name="surrealdb-records"></a>
 ## SurrealDB records and relations
 
-On [SurrealDB](database.md#surrealdb), use `record` for a link to a particular table or `any_record` for a link to any table. To track a link, call `reference_on_delete`. For example, a book can stay in the catalog when you delete its author.
+On [SurrealDB](database.md#surrealdb), use `record` for a link to a particular table or `any_record` for a link to any table. To track a link, call `reference_on_delete`. For example, a book can stay in the catalog when you delete its author. If you've already created the `books` table, use `alter` in a new migration to add just the `author` field.
 
 ```rust
 use laravel::db::schema::ReferenceAction;
@@ -447,9 +451,14 @@ tx.schema().create("books", |table| {
 
 `Unset` removes the field and requires a nullable column. `Cascade` deletes the record that holds the link. `Reject` prevents deletion of the linked record. A [record reference](https://surrealdb.com/docs/reference/query-language/language-primitives/record-references) can point to a missing record. The schema builder therefore rejects `constrained` on SurrealDB. If the target must exist, enforce that condition when writing the link.
 
-To connect two existing records and store attributes on the connection, create a relation table. SurrealDB supplies the `in` and `out` fields and checks that both endpoints exist when you [save a relation](database.md#surrealdb-relations).
+To store attributes on the connection between two records, create a relation table. For example, to add reviews to the [catalog](database.md#surrealdb-books), create a table for readers and another for the reviews. SurrealDB supplies the `in` and `out` fields and checks that both endpoints exist when you [save a relation](database.md#surrealdb-relations).
 
 ```rust
+tx.schema().create("readers", |table| {
+    table.id();
+    table.string("name");
+}).await?;
+
 tx.schema().create("reviews", |table| {
     table.relation("readers", "books");
     table.integer("stars");
@@ -459,6 +468,8 @@ tx.schema().create("reviews", |table| {
 
 <a name="check-constraints"></a>
 ## Check constraints
+
+The SQL drivers support table-level check constraints. On SurrealDB, define a field with an `ASSERT` clause in a [native migration](migrations.md#surrealdb-migrations). The builder rejects `table.check` on this driver.
 
 Check constraints enforce a condition on every row written to a table, such as ensuring a product's price is never negative. The database rejects any insert or update that violates the constraint. Build the expression using the [query builder condition API](queries.md#conditions):
 

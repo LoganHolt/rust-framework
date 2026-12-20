@@ -43,7 +43,7 @@ If the table cannot be inferred from the name, the generated migration starts em
 <a name="migration-structure"></a>
 ## Migration structure
 
-Each migration defines a single public `migrate` function that Laravel executes once per database. For example, this migration creates a `posts` table using the [schema builder](schema.md), generating the appropriate SQL for PostgreSQL, MySQL, MariaDB, or SQLite automatically:
+Each migration defines a single public `migrate` function that Laravel executes once per database. For example, this migration creates a `posts` table using the [schema builder](schema.md), generating the appropriate SQL for PostgreSQL, MySQL, MariaDB, or SQLite automatically. For a SurrealDB example with a [record link](schema.md#surrealdb-records) in place of a foreign key, see the schema guide.
 
 ```rust
 // database/migrations/2026_10_27_143000_create_posts_table.rs
@@ -172,11 +172,13 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 
 Use a WebSocket or embedded [SurrealDB connection](database.md#surrealdb) for migrations. If you manage the schema with [SurrealKit](https://surrealdb.com/docs/operate/schema-migration), you can use the driver without registering Laravel migrations. Choose one owner for each schema object.
 
+For a new application, start with the [catalog migration](database.md#surrealdb-books). A WebSocket server keeps the schema available to later commands. For an embedded application, use SurrealKV to keep the schema on disk and close the store before running `laravel migrate` in another process. With `surreal+mem://` each process has its own store, so run the migrations in the process that uses it. The [test application](testing.md#refreshing-the-database) does this for you.
+
 A migration that accepts `&mut Transaction<'_>` commits its changes and its migration record together. A migration that accepts `&Connection` can leave changes in place on failure. Make those steps safe to run again. On SurrealDB 4.1, keep a synchronous index build in a separate transaction from writes to the table it indexes. Use [`online()`](schema.md#changing-large-tables) on a connection to build an index concurrently and wait for it to become ready. Coordinate deployments that build indexes on the same server. SurrealDB can report a write conflict even for builds in separate databases. Laravel retries standalone schema changes and schema restores on a confirmed transaction conflict. Migration callbacks run once.
 
 An existing database can keep compatibility level 3 after the server moves to 4.1. Check `RETURN (INFO FOR DB).compatibility` before applying migrations. Follow the [SurrealDB upgrade guide](https://surrealdb.com/docs/operate/upgrading/3x-to-4x) and [4.1 upgrade notes](https://surrealdb.com/changelog/surrealdb/4.1.0) for backups and index rebuilds. Test the change to level 4 separately on a copy. Laravel leaves the compatibility level to the database administrator.
 
-The schema builder can create [relation tables](schema.md#surrealdb-records), analyzers, functions, events, and materialized views. For example, index the title of each book and publish only visible books through a view.
+The schema builder can create [relation tables](schema.md#surrealdb-records), analyzers, functions, events, and materialized views. For example, given a `books` table with a `title` and a `visible` flag, index the title and publish only visible books through a view.
 
 ```rust
 tx.schema().create_analyzer("words", "TOKENIZERS blank, class FILTERS lowercase").await?;
@@ -214,7 +216,7 @@ tx.query(
 .await?;
 ```
 
-Laravel leaves the database's compatibility level unchanged. Check it with `INFO FOR DB` before upgrading an existing store.
+After this migration, any code that inserts a stock entry must also provide `source`. For example, update the [catalog transaction](database.md#surrealql) to insert `values! { book_key: book_id, source: "delivery" }`. Check `INFO FOR DB` before upgrading an existing store. Laravel leaves the database's compatibility level unchanged.
 
 <a name="running-migrations"></a>
 ## Running migrations

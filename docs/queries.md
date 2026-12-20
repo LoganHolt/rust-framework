@@ -163,6 +163,8 @@ A `sum` of integers decodes into `i64` or `Decimal`, and a sum of decimals into 
 <a name="chunking-and-streaming"></a>
 ### Chunking and streaming
 
+On [SurrealDB](database.md#surrealql), the 4.1.2 SDK buffers a remote query before yielding rows. Paging by key limits the size of each result over WebSocket and HTTP.
+
 When you need to work through thousands of rows, you don't want them all in memory at once. `chunk_by_id` returns a stream of pages of rows ordered by a unique, non-null key, such as an integer, UUID, ULID, or string. Each page starts after the last key of the previous one, so the loop may update or delete the rows it reads:
 
 ```rust
@@ -432,6 +434,8 @@ db::table("users").filter(col("options->notifications->mentions").eq(true));
 
 Compare with the type the document holds: a number for a JSON number, and a string for a JSON string. On SQLite, `col("options->size").eq("3")` doesn't match `{"size": 3}`.
 
+On SurrealDB, `col("details->pages")` reads the numeric `pages` field in the [book document](database.md#surrealdb-documents). To find books with at least 200 pages, use `db::table("books").filter(col("details->pages").ge(200))`. In raw SurrealQL, use `details.pages` for the same field. The `->` operator in SurrealQL follows a [graph edge](database.md#surrealdb-relations).
+
 You may also query JSON arrays and object keys using `json_contains`, `json_has_key`, and `json_length`. Like other conditions, `json_contains` and `json_has_key` may be negated with `!`:
 
 ```rust
@@ -443,7 +447,7 @@ db::table("users").filter(col("options->languages").json_length().gt(1));
 
 On PostgreSQL, MySQL, and MariaDB, `json_contains` can also match partial JSON objects, like `col("options").json_contains(json!({ "theme": "dark" }))`. SQLite supports only single values and arrays of values, so passing a JSON object returns an error.
 
-A selected JSON path decodes into a `String` when it holds text. PostgreSQL, MySQL, and MariaDB return extracted JSON numbers and booleans as text, whereas SQLite returns them as numbers (`1` or `0` for booleans), so compare non-text JSON values in a condition rather than selecting them directly. A JSON `null` reads as `NULL` on every database, so it decodes into `None` and matches `is_null`, not the text `"null"`. On MySQL and MariaDB, these reads don't use a functional index on `json_unquote(json_extract(..))`, so to index a JSON path, add an indexed generated column and filter on that column.
+A selected JSON path decodes into a `String` when it holds text. PostgreSQL, MySQL, and MariaDB return extracted JSON numbers and booleans as text, whereas SQLite returns them as numbers (`1` or `0` for booleans), so compare non-text JSON values in a condition rather than selecting them directly. On the SQL drivers, a JSON `null` reads as `NULL`, so it decodes into `None` and matches `is_null`, not the text `"null"`. On SurrealDB, numbers and booleans retain their types, and `is_null` matches both `NONE` and `NULL`. On MySQL and MariaDB, these reads don't use a functional index on `json_unquote(json_extract(..))`, so to index a JSON path, add an indexed generated column and filter on that column.
 
 <a name="dates"></a>
 ### Dates
@@ -493,7 +497,7 @@ let articles = db::table("articles").filter(search.clone()).order_by(search).lim
 
 On PostgreSQL, MySQL, and MariaDB, the columns need a full-text index on exactly the searched columns. Create it in a migration with [`table.full_text`](schema.md#creating-indexes), for example `table.full_text(["title", "body"])`.
 
-On SurrealDB, create one index per column with `table.full_text("title")` and `table.full_text("body")`. A row matches if either column matches. Laravel adds the two relevance scores. Choose the language when you define each index. Setting it on the query returns an error.
+On SurrealDB, create one index per column with `table.full_text("title")` and `table.full_text("body")`. A row matches if either column matches. Laravel adds the two relevance scores. Choose the language when you define each index. Setting it on the query returns an error. To combine the matches with vector similarity, see [hybrid search](search.md#surrealdb-hybrid-search).
 
 You can customize how the database parses search terms by chaining a variety of methods on `db::search`:
 
@@ -808,7 +812,7 @@ let rows: Vec<_> = emails
 db::table("subscribers").insert(rows).await?;
 ```
 
-Because each value is sent as a bound parameter, very large batch inserts can hit your database's parameter limit (65,535 on PostgreSQL and MySQL, and 32,766 on SQLite). For large imports, iterate in chunks (`emails.chunks(1_000)`, for example) and run a separate `insert` for each chunk.
+Because each value is sent as a bound parameter, very large batch inserts can hit your database's parameter limit (65,535 on PostgreSQL and MySQL, and 32,766 on SQLite). For large imports, iterate in chunks (`emails.chunks(1_000)`, for example) and run a separate `insert` for each chunk. On SurrealDB, the builder uses the field names from `values!` for each object. Allow for the additional writes made by indexes and events when choosing a batch size.
 
 If the table has an auto-incrementing ID, use `insert_get_id` to insert a row and immediately retrieve its generated key, passing the key column name as the second argument (on MySQL, this must be the table's auto-increment column):
 
@@ -946,7 +950,7 @@ Outside a transaction each page commits separately. A timeout can leave the last
 <a name="connections-and-transactions"></a>
 ## Connections and transactions
 
-On [SurrealDB](database.md#surrealdb), use `lock_for_update` inside an interactive transaction. Shared locks, `nowait`, and `skip_locked` return errors. The builder supports inner joins and the subqueries used by model relationships. Outer and cross joins, unions, and `insert_using` require a different query. For graph traversal or a native record range, use a bound [SurrealQL statement](database.md#surrealql) on the same connection.
+On [SurrealDB](database.md#surrealdb), the builder supports inner joins and the subqueries used by model relationships. Outer and cross joins, unions, and `insert_using` require a different query. For graph traversal or a native record range, use a bound [SurrealQL statement](database.md#surrealql) on the same connection.
 
 Queries run against your default database connection unless you select another configured connection with `connection`:
 
@@ -980,6 +984,8 @@ When a connection is configured with [read and write replicas](database.md#read-
 
 <a name="pessimistic-locking"></a>
 ### Pessimistic locking
+
+For [SurrealDB](database.md#surrealql), use `lock_for_update` inside a WebSocket or embedded transaction. SurrealDB doesn't support `shared_lock`, `skip_locked` or `nowait`. For a counter, you can often [increment the field in a single update](database.md#surrealql) without reading it first.
 
 When two concurrent requests read and update the same row, such as an account balance, one write can silently overwrite the other. Inside a transaction, you can prevent race conditions with `lock_for_update` (which blocks other transactions from modifying or locking the selected rows until your transaction ends) or `shared_lock` (which allows other reads while preventing modifications):
 

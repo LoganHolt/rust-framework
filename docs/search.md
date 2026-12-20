@@ -76,8 +76,10 @@ Search is an optional Cargo feature. Enable `search` on `laravel-rust` in your a
 
 ```toml
 [dependencies]
-laravel-rust = { version = "1", features = ["database-postgres", "search"] }
+laravel-rust = { version = "0.4", features = ["database-postgres", "search"] }
 ```
+
+If you are following the [SurrealDB guide](database.md#surrealdb), add `search` to the existing feature list. Keep the same dependency source and database features.
 
 Laravel reads your search settings from environment variables. The defaults work for most applications:
 
@@ -696,7 +698,20 @@ Each engine merges the two rankings its own way, so the same search may order po
 <a name="surrealdb-hybrid-search"></a>
 ### Indexed hybrid search on SurrealDB
 
-For a large collection of documents, you can ask SurrealDB to combine two short lists of candidates in one request. This example uses a full-text index on `title` and a [vector index](schema.md#vector-columns) on `embedding`. Pass a vector with the same number of dimensions as the index.
+For a large collection of documents, you can ask SurrealDB to combine two short lists of candidates in one request. The following query runs directly on your [SurrealDB connection](database.md#surrealdb), so it works even if you use a different search engine for your models. In a new migration, create a [full-text index](queries.md#full-text-search) on `title` and a [vector index](schema.md#vector-columns) on `embedding`.
+
+```rust
+tx.schema()
+    .create("documents", |table| {
+        table.id();
+        table.string("title").full_text();
+        table.boolean("published").default(false);
+        table.vector("embedding", 3).index();
+    })
+    .await?;
+```
+
+We're using three dimensions so you can try the query with a few [sample vectors](queries.md#vector-similarity). For real documents, use the same [embedding model](ai.md#querying-embeddings) for the documents and the search terms. Its output size must match the column's dimensions.
 
 ```rust
 use laravel::db::{self, RecordId, Vector};
@@ -723,6 +738,40 @@ pub async fn find_documents(terms: &str, embedding: Vector) -> laravel::Result<V
 ```
 
 The vector query asks for 20 neighbors with a search breadth of 100. [Reciprocal rank fusion](https://surrealdb.com/docs/reference/query-language/functions/database-functions/search) uses the position of each document in both lists to return up to 10 hits. Apply visibility filters to both queries before ranking. Raw queries bypass model scopes, so include any constraints your model normally applies.
+
+To try the query, put `find_documents` and the following [database test](testing.md#refreshing-the-database) in `tests/search.rs`. Only `Night sky` matches both queries. `Stargazing` matches by vector alone. The draft would match both, so the test checks the ID of each result.
+
+```rust
+use laravel::db::values;
+use laravel::testing::prelude::*;
+
+#[laravel::test]
+async fn readers_only_find_published_documents(_app: Application) -> laravel::Result<()> {
+    let documents = db::table("documents");
+    let embedding = Vector::from(vec![1.0_f32, 0.0, 0.0]);
+
+    let sky = values! { title: "Night sky", published: true, embedding: embedding.clone() };
+    let stars = values! {
+        title: "Stargazing",
+        published: true,
+        embedding: Vector::from(vec![0.9_f32, 0.1, 0.0]),
+    };
+    let draft = values! { title: "Night sky draft", published: false, embedding: embedding.clone() };
+
+    let first = documents.insert_get_id(sky, "id").await?;
+    let second = documents.insert_get_id(stars, "id").await?;
+    documents.insert(draft).await?;
+
+    let hits = find_documents("night", embedding).await?;
+
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].id, RecordId::new("documents", first));
+    assert_eq!(hits[1].id, RecordId::new("documents", second));
+    assert!(hits[0].rrf_score > hits[1].rrf_score);
+
+    Ok(())
+}
+```
 
 <a name="letting-the-engine-embed"></a>
 ### Letting the engine embed

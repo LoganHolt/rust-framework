@@ -258,7 +258,7 @@ pub struct Book {
 }
 ```
 
-`reader.books().attach(&book).await?` writes the reader's record ID to `in` and the book's to `out`. The edge supplies both join keys. You may [define a join-row model](#defining-join-row-models) to store extra attributes such as a rating. In that case specify the table on `#[join_row]`. Use [`db::relate`](database.md#surrealdb-relations) to assign the edge a specific record ID.
+`reader.books().attach(&book).await?` writes the reader's record ID to `in` and the book's to `out`. The edge supplies both join keys. You may [define a join-row model](#defining-join-row-models) to store extra attributes such as a rating. In that case specify the table on `#[join_row]`. Use [`db::relate`](database.md#surrealdb-relations) to assign the edge a specific record ID. If you use the [catalog's `reviews` table](schema.md#surrealdb-records), supply the required `stars` value when creating the edge. A plain `attach` only supplies the endpoints.
 
 <a name="has-one-of-many"></a>
 ### Has one of many

@@ -779,7 +779,9 @@ On the SQL drivers, each test runs in a transaction that's never committed, so i
 
 If your application has hundreds of migrations, rebuilding the copies can take a while. To build them faster, [squash your migrations](migrations.md#squashing-migrations) into a schema file. Laravel loads the file into each copy, then runs only the migrations you've added since.
 
-For [SurrealDB](database.md#surrealdb), enable `database-surrealdb-mem` in your dev dependencies and call `refresh_database` as usual. Laravel creates an isolated in-memory store for each test connection, including secondary connections. It applies the schema and runs any remaining migrations on the default connection. You can test a real commit, including after-commit work. The next test starts with a fresh store. This requires no server or Cloud credentials.
+For [SurrealDB](database.md#surrealdb), enable `database-surrealdb-mem` in your dev dependencies and call `refresh_database` as usual. Laravel creates an isolated in-memory store for each test connection, including secondary connections. It applies the schema and runs any remaining migrations on the default connection. You can test a real commit, including after-commit work. The next test starts with a fresh store. This requires no server or Cloud credentials. For a complete example, see [the catalog tests](database.md#surrealdb-books).
+
+Because the test uses an embedded store, it doesn't exercise server authentication, TLS, replica routing or WebSocket subscriptions. Test those separately against a disposable server without `refresh_database`.
 
 To give a test the rows it needs, create them with [`create!`](models.md#creating-models) (shown in [Acting as a user](#acting-as-a-user)) or with [model factories](factories.md).
 
@@ -798,7 +800,7 @@ let posts = Post::factory()
     .await?;
 ```
 
-When a test needs a larger set of fixture data, call `seed` with one of your [seeders](seeding.md). It runs in the test's transaction, so its rows disappear when the test ends:
+When a test needs a larger set of fixture data, call `seed` with one of your [seeders](seeding.md). On the SQL drivers it runs in the test's transaction. On SurrealDB it runs in the test's isolated store. In both cases its rows disappear when the test ends.
 
 ```rust
 use app::seeders;
@@ -825,7 +827,7 @@ pub fn configure() -> ApplicationBuilder {
 }
 ```
 
-The seeder runs once for each copy of the test database, right after the migrations. Each test rolls back only its own changes, so every test starts with the seeded rows, including tests that count or list rows. Like the migrations, the seeder runs again when you change your application's code.
+The seeder runs once for each copy of the test database, right after the migrations. SurrealDB creates a new store for each test and seeds each one. On the SQL drivers, each test rolls back only its own changes, so every test starts with the seeded rows, including tests that count or list rows. Like the migrations, the seeder runs again when you change your application's code.
 
 A test may still call `seed` for the rows it adds on top. Seeders that already ran for the copy don't run again, so a test that seeds `users`, which calls `roles`, doesn't create the roles twice.
 
@@ -842,7 +844,7 @@ async fn the_archive_paginates(app: Application) {
 }
 ```
 
-Both `seed` and `seed_once` require [`refresh_database`](#refreshing-the-database) to be enabled on your test application. Because `refresh_database` runs each test against an isolated database copy and rolls back changes automatically, requiring it prevents a test seeder from accidentally writing fixture data into a shared or local development database.
+Both `seed` and `seed_once` require [`refresh_database`](#refreshing-the-database) to be enabled on your test application. This keeps fixture data out of shared and local development databases. Laravel rolls back the test transaction on the SQL drivers and discards the in-memory store on SurrealDB.
 
 <a name="database-assertions"></a>
 ### Database assertions
@@ -872,6 +874,8 @@ async fn cancelling_an_import_fails_it(app: Application) {
 | `assert_model_missing(&model)` | That the model's table has no row with the model's key |
 
 `null` matches SQL NULL, and numbers and booleans match however the database stores them. Write dates and times in the database's own text format: PostgreSQL writes a `timestamptz` as `2026-10-23 12:00:00+00`, and MySQL writes a `DATETIME` as `2026-10-23 12:00:00`. When `assert_database_has` fails, it shows the rows that came closest, in that format.
+
+On SurrealDB, pass the key itself for `id`, as in `json!({ "id": book.id })` for an integer key. The assertions match both an absent field and an explicit null with `null`. When the distinction matters, [check `IS NONE` and `IS NULL`](database.md#surrealdb-documents) in the query.
 
 To read a connection other than the default, name it with `connection`: `app.assert_database_count("audits", 1).connection("reporting").await`.
 
