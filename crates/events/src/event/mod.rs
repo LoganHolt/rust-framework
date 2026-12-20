@@ -513,7 +513,10 @@ async fn dispatch_erased(
     let _ = failure;
     #[cfg(feature = "database")]
     if crate::db::callbacks::current().is_some() && !runs_at_dispatch(kind.id) {
-        return hold(dispatcher, kind, event, options, failure).await;
+        // Keep the listener and after-commit futures out of handlers that
+        // dispatch from a transaction (see tests/future_depth.rs).
+        let held: BoxFuture<'_, _> = Box::pin(hold(dispatcher, kind, event, options, failure));
+        return held.await;
     }
 
     dispatcher.run(kind, event, options).await
