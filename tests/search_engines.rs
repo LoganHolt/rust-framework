@@ -2148,6 +2148,29 @@ mod custom {
         assert_eq!(*written.lock().unwrap(), ["articles 1", "articles 2"]);
     }
 
+    #[tokio::test]
+    async fn an_ambiguous_name_never_changes_an_index() {
+        let directory = crate::support::TempDir::new("search-custom-ambiguous");
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let app = fixed_app(&directory, "body_only_", &written).await;
+
+        // The prefixed index of Post is also the unprefixed index of BodyOnlyPost...
+        for command in ["search:delete-index", "search:flush", "search:import", "search:index"] {
+            app.command(&format!("{command} body_only_posts"))
+                .await
+                .assert_failed()
+                .assert_error_output_contains("more than one searchable model matches `body_only_posts`");
+        }
+
+        assert!(written.lock().unwrap().is_empty());
+        app.command("search:index Post").await.assert_successful();
+        app.command("search:index BodyOnlyPost").await.assert_successful();
+        assert_eq!(
+            *written.lock().unwrap(),
+            ["index body_only_posts", "index body_only_body_only_posts"]
+        );
+    }
+
     /// Each command takes the model's struct name, its index's name without the prefix, or the
     /// name with the prefix that the commands print.
     #[tokio::test]
