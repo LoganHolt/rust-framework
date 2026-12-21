@@ -466,8 +466,39 @@ async fn a_record_user_reads_only_their_rows_while_the_service_keeps_its_identit
         assert_eq!(second?, [RecordId::new("readers", "two")], "{scheme}");
         assert_eq!(service_view?, everyone, "{scheme}");
 
-        // A user's transaction commits on their own session.
         if scheme == "surreal+ws" {
+            // Inside the service's transaction the user still reads as themselves.
+            let inside_a_service_transaction = service
+                .transaction(async |_| service.as_record_user(token.clone(), readable_readers).await)
+                .await?;
+            assert_eq!(inside_a_service_transaction, only_the_user);
+
+            // A live query opened by the user is subject to the user's permissions.
+            let subscribed = service
+                .as_record_user(token.clone(), async |user| {
+                    let live = user.query("LIVE SELECT * FROM readers").live(4).await?;
+                    live.close().await
+                })
+                .await;
+            assert!(subscribed.is_ok(), "{subscribed:?}");
+            assert_eq!(readable_readers(&service).await?, everyone);
+
+            // Losing the shared socket midway fails the user's query. It never widens it.
+            let after_socket_loss = service
+                .as_record_user(token.clone(), async |user| {
+                    readable_readers(user).await?;
+                    service.close().await;
+                    readable_readers(user).await
+                })
+                .await;
+            assert!(
+                after_socket_loss.as_ref().map_or(true, |seen| seen == &only_the_user),
+                "{after_socket_loss:?}"
+            );
+            service.disconnect();
+            assert_eq!(readable_readers(&service).await?, everyone);
+
+            // A user's transaction commits on their own session.
             service
                 .as_record_user(token.clone(), async |user| {
                     user.transaction(async |_| readable_readers(user).await.map(drop)).await

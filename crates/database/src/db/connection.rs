@@ -319,10 +319,9 @@ impl Connection {
     /// The user gets sessions of their own, signed in with the token before `work` can send a
     /// query. They never borrow this connection's sessions, so the service identity and the
     /// user's can't be mistaken for each other. Over WebSocket they share one of this
-    /// connection's sockets, so signing in costs no new connection. Over HTTP, inside a
-    /// transaction on this connection, and in a test that refreshes the database, they
-    /// connect for themselves. Laravel closes them when `work` returns, fails, panics, or
-    /// is cancelled.
+    /// connection's sockets, so signing in costs no new connection. Over HTTP and inside a
+    /// transaction on this connection they connect for themselves. Laravel closes them when
+    /// `work` returns, fails, panics, or is cancelled.
     ///
     /// Run the user's queries on the connection passed to `work`. This handle, the `db::`
     /// functions and models that use the default connection keep the service identity.

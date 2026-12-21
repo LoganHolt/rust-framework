@@ -102,7 +102,13 @@ impl SurrealConn {
         }
         let connect = || async move { any::connect((address, config)).await.map_err(DatabaseError::from) };
         // A clone starts with the identity of the session it was cloned from. Nothing may
-        // query it before the authentication below replaces that identity.
+        // query it before the authentication below replaces that identity, and only a
+        // token replaces it for certain.
+        if options.borrowed_transport && o.auth_level != crate::config::database::SurrealAuthLevel::Token {
+            return Err(protocol(
+                "a borrowed SurrealDB connection requires token authentication",
+            ));
+        }
         let shares_transport = o.protocol.embedded() || options.borrowed_transport;
         let client = if shares_transport {
             options.engine.get_or_try_init(connect).await?.clone()
