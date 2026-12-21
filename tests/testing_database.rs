@@ -60,7 +60,6 @@ async fn statement(sql: String) -> laravel::Result<()> {
 
 async fn seed(table: &str) -> laravel::Result<()> {
     let (decimal, json) = match db::default_connection()?.driver() {
-        #[cfg(feature = "database-surrealdb")]
         Driver::SurrealDb => unreachable!("this fixture exercises SQL syntax"),
         Driver::Postgres => ("NUMERIC(10, 3)", "JSON"),
         Driver::MySql | Driver::MariaDb => ("DECIMAL(10, 3)", "JSON"),

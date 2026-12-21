@@ -414,7 +414,6 @@ fn contract_application(connection: ConnectionConfig) -> Application {
 async fn conflict() -> laravel::Result<()> {
     let connection = db::default_connection()?;
     match connection.driver() {
-        #[cfg(feature = "database-surrealdb")]
         Driver::SurrealDb => unreachable!("this test injects a SQL-specific conflict"),
         Driver::Postgres => {
             connection

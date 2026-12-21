@@ -118,7 +118,6 @@ pub enum Driver {
     /// SQLite.
     Sqlite,
     /// The native SurrealQL dialect.
-    #[cfg(feature = "database-surrealdb")]
     SurrealDb,
 }
 
@@ -150,7 +149,6 @@ impl Driver {
             Self::MySql => Some(SqlDialect::MySql),
             Self::MariaDb => Some(SqlDialect::MariaDb),
             Self::Sqlite => Some(SqlDialect::Sqlite),
-            #[cfg(feature = "database-surrealdb")]
             Self::SurrealDb => None,
         }
     }
@@ -158,11 +156,7 @@ impl Driver {
     /// Whether this connection uses the SurrealQL dialect.
     #[must_use]
     pub const fn is_surrealdb(self) -> bool {
-        #[cfg(feature = "database-surrealdb")]
-        if matches!(self, Self::SurrealDb) {
-            return true;
-        }
-        false
+        matches!(self, Self::SurrealDb)
     }
 
     const fn supports_savepoints(self) -> bool {
@@ -177,7 +171,6 @@ impl Driver {
             Driver::Postgres => {
                 let _ = write!(sql, "${position}");
             }
-            #[cfg(feature = "database-surrealdb")]
             Driver::SurrealDb => {
                 let _ = write!(sql, "$_p{position}");
             }
@@ -191,7 +184,6 @@ impl Driver {
             Self::MySql => "MySQL",
             Self::MariaDb => "MariaDB",
             Self::Sqlite => "SQLite",
-            #[cfg(feature = "database-surrealdb")]
             Self::SurrealDb => "SurrealDB",
         }
     }
@@ -204,6 +196,13 @@ impl Driver {
 }
 
 /// The database's name, such as `PostgreSQL` or `MariaDB`.
+/// A connection can't select SurrealDB without the `database-surrealdb` feature. Code that
+/// needs the driver's modules is therefore unreachable for it in a build without them.
+#[cfg(not(feature = "database-surrealdb"))]
+pub(crate) fn surrealdb_is_disabled() -> ! {
+    unreachable!("a SurrealDB connection requires the `database-surrealdb` feature")
+}
+
 impl fmt::Display for Driver {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.name())

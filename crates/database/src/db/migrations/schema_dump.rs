@@ -252,7 +252,8 @@ pub async fn dump(connection: &Connection, path: &Path, migration_data: bool) ->
             all(
                 feature = "database-postgres",
                 feature = "database-mysql",
-                feature = "database-sqlite"
+                feature = "database-sqlite",
+                feature = "database-surrealdb"
             ),
             expect(unreachable_patterns, reason = "every driver is enabled")
         )]
@@ -373,7 +374,8 @@ pub async fn load(connection: &Connection, dump: &SchemaFile) -> Result<()> {
             all(
                 feature = "database-postgres",
                 feature = "database-mysql",
-                feature = "database-sqlite"
+                feature = "database-sqlite",
+                feature = "database-surrealdb"
             ),
             expect(unreachable_patterns, reason = "every driver is enabled")
         )]

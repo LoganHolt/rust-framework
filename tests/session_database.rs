@@ -233,7 +233,6 @@ async fn rows(app: &Application) -> laravel::Result<Vec<(String, laravel::time::
 async fn identity(app: &Application, id: &str) -> laravel::Result<(Option<i64>, Option<String>, Option<String>)> {
     let connection = sessions(app).await?;
     let placeholder = match connection.driver() {
-        #[cfg(feature = "database-surrealdb")]
         db::Driver::SurrealDb => "type::record('laravel_sessions', $_p1)",
         db::Driver::Postgres => "$1",
         _ => "?",

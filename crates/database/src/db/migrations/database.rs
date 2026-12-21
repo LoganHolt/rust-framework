@@ -18,7 +18,11 @@ pub async fn drop_all(connection: &Connection) -> Result<()> {
         #[cfg(feature = "database-sqlite")]
         Driver::Sqlite => drop_sqlite(connection).await,
         #[cfg_attr(
-            all(feature = "database-mysql", feature = "database-sqlite"),
+            all(
+                feature = "database-mysql",
+                feature = "database-sqlite",
+                feature = "database-surrealdb"
+            ),
             expect(unreachable_patterns, reason = "every driver is enabled")
         )]
         _ => unreachable!("a connection's driver is always an enabled one"),
@@ -148,7 +152,6 @@ const POSTGRES_OBJECTS: &str = "\
 #[cfg(any(feature = "database-mysql", feature = "database-sqlite"))]
 async fn objects(connection: &Connection) -> Result<(Vec<String>, Vec<String>)> {
     let sql = match connection.driver() {
-        #[cfg(feature = "database-surrealdb")]
         Driver::SurrealDb => unreachable!("SurrealDB inspects objects through INFO FOR DB"),
         Driver::Postgres => unreachable!("PostgreSQL drops through `drop_postgres`"),
         Driver::MySql | Driver::MariaDb => {

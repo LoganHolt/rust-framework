@@ -377,6 +377,8 @@ impl Connection {
                 }
                 return self.lease().await?.surreal_version().await;
             }
+            #[cfg(not(feature = "database-surrealdb"))]
+            Driver::SurrealDb => crate::db::surrealdb_is_disabled(),
             Driver::Sqlite => "SELECT sqlite_version()",
             Driver::Postgres | Driver::MySql | Driver::MariaDb => "SELECT version()",
         };

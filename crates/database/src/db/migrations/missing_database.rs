@@ -81,7 +81,6 @@ impl MissingDatabase {
             Driver::MySql | Driver::MariaDb => {
                 format!("CREATE DATABASE IF NOT EXISTS `{}`", self.name.replace('`', "``"))
             }
-            #[cfg(feature = "database-surrealdb")]
             Driver::SurrealDb => {
                 return Err(crate::error::fail(
                     "SurrealDB needs an explicitly provisioned namespace and database",

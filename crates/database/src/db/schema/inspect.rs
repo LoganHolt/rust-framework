@@ -161,6 +161,8 @@ impl<'a> Schema<'a> {
                         .await
                         .map_err(|error| error.at(location));
                 }
+                #[cfg(not(feature = "database-surrealdb"))]
+                Driver::SurrealDb => crate::db::surrealdb_is_disabled(),
                 Driver::Postgres => on
                     .query("select count(*) from pg_class where oid = to_regclass($1) and relkind in ('r', 'p')".into())
                     .bind(table.quoted(driver)),
@@ -320,7 +322,6 @@ impl<'a> Schema<'a> {
         Box::pin(async move {
             let driver = on.driver();
             let query = match driver {
-                #[cfg(feature = "database-surrealdb")]
                 Driver::SurrealDb => return Ok(Vec::new()),
                 Driver::Postgres => on
                     .query(
@@ -464,6 +465,8 @@ impl<'a> Schema<'a> {
                         .await
                         .map_err(|error| error.at(location));
                 }
+                #[cfg(not(feature = "database-surrealdb"))]
+                Driver::SurrealDb => crate::db::surrealdb_is_disabled(),
                 Driver::Postgres => {
                     "select c.relname as name, n.nspname as schema from pg_class c \
                      join pg_namespace n on n.oid = c.relnamespace \
@@ -524,6 +527,8 @@ impl<'a> Schema<'a> {
                         .await
                         .map_err(|error| error.at(location));
                 }
+                #[cfg(not(feature = "database-surrealdb"))]
+                Driver::SurrealDb => crate::db::surrealdb_is_disabled(),
                 Driver::Postgres => on
                     .query(
                         "select a.attname as name, format_type(a.atttypid, a.atttypmod) as type_name, \
@@ -611,6 +616,8 @@ async fn indexes(
                 .await
                 .map_err(|error| error.at(location));
         }
+        #[cfg(not(feature = "database-surrealdb"))]
+        Driver::SurrealDb => crate::db::surrealdb_is_disabled(),
         Driver::Postgres => on
             .query(
                 "select ic.relname as name, (select string_agg(a.attname, ',' order by k.position) \
@@ -700,6 +707,8 @@ async fn views(on: &mut On<'_>, schema: Option<&str>, location: &'static Locatio
                 .await
                 .map_err(|error| error.at(location));
         }
+        #[cfg(not(feature = "database-surrealdb"))]
+        Driver::SurrealDb => crate::db::surrealdb_is_disabled(),
         Driver::Postgres => on
             .query(
                 "select viewname as name, schemaname as schema, definition from pg_views \

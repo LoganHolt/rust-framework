@@ -10,6 +10,6 @@ To upgrade, change the `laravel-rust` version in your application's `Cargo.toml`
 
 ### Matching on database drivers
 
-When you enable `database-surrealdb` or either embedded feature, add a `Driver::SurrealDb` arm to exhaustive matches on `laravel::db::Driver`. If a helper only needs to know whether it is using SurrealDB, call `driver.is_surrealdb()`. The method is available on every database build.
+`laravel::db::Driver` has a new `SurrealDb` variant. It is present in every build, like the SQL variants, so add a `Driver::SurrealDb` arm to exhaustive matches. If a helper only needs to know whether it is using SurrealDB, call `driver.is_surrealdb()`. A connection can only select SurrealDB when `database-surrealdb` or one of the embedded features is enabled.
 
 The [SurrealDB driver](docs/database.md#surrealdb) uses SurrealQL. Review any raw queries and migrations before changing the connection URL.

@@ -1418,7 +1418,6 @@ impl Drop for Declared {
 /// savepoint command.
 pub(super) fn span(driver: Driver, sql: &str) -> tracing::Span {
     let system = match driver {
-        #[cfg(feature = "database-surrealdb")]
         Driver::SurrealDb => "surrealdb",
         Driver::Postgres => "postgresql",
         Driver::MariaDb => "mariadb",

@@ -208,7 +208,6 @@ impl DatabaseError {
             return false;
         };
         match driver {
-            #[cfg(feature = "database-surrealdb")]
             Driver::SurrealDb => server.kind == ErrorKind::SerializationFailure,
             Driver::Postgres => matches!(server.kind, ErrorKind::Deadlock | ErrorKind::SerializationFailure),
             Driver::MySql | Driver::MariaDb => {
@@ -224,7 +223,6 @@ impl DatabaseError {
             Driver::MySql | Driver::MariaDb => self
                 .as_server_error()
                 .is_some_and(|server| matches!(server.mysql_errno, Some(1020 | 1206 | 1213))),
-            #[cfg(feature = "database-surrealdb")]
             Driver::SurrealDb => self.is_retryable(driver),
             Driver::Postgres | Driver::Sqlite => false,
         }
@@ -242,7 +240,6 @@ impl DatabaseError {
             return false;
         };
         match driver {
-            #[cfg(feature = "database-surrealdb")]
             Driver::SurrealDb => server.code.as_deref() == Some("NotFound::Database"),
             Driver::Postgres => server.code.as_deref() == Some("3D000"),
             Driver::MySql | Driver::MariaDb => server.mysql_errno == Some(1049),

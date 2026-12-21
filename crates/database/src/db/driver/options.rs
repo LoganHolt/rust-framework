@@ -122,7 +122,8 @@ impl DriverOptions {
             #[cfg(not(all(
                 feature = "database-postgres",
                 feature = "database-mysql",
-                feature = "database-sqlite"
+                feature = "database-sqlite",
+                feature = "database-surrealdb"
             )))]
             _ => Err(crate::error::fail("database connection uses a disabled driver")),
         }

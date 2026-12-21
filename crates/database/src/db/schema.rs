@@ -253,7 +253,6 @@ impl<'a> Schema<'a> {
         };
         let joined = connection.joined(None)?.is_some();
         match connection.driver() {
-            #[cfg(feature = "database-surrealdb")]
             Driver::SurrealDb => {
                 let _ = (joined, callback);
                 Err(crate::error::fail("SurrealDB cannot suspend record reference checks"))

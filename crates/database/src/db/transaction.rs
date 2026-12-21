@@ -540,7 +540,6 @@ fn rejected_by_database(driver: Driver, error: &Error, committing: bool) -> bool
         Driver::MySql | Driver::MariaDb if committing => {
             cause.invalidates_transaction(driver) || server.mysql_errno == Some(1205)
         }
-        #[cfg(feature = "database-surrealdb")]
         Driver::SurrealDb => !committing || cause.is_retryable(driver),
         Driver::Postgres | Driver::MySql | Driver::MariaDb => true,
     }
@@ -1114,7 +1113,6 @@ async fn fk_enabled(conn: &mut DriverConn, driver: Driver) -> Result<bool> {
     let sql = match driver {
         Driver::Sqlite => "PRAGMA foreign_keys",
         Driver::MySql | Driver::MariaDb => "SELECT CAST(@@foreign_key_checks AS SIGNED)",
-        #[cfg(feature = "database-surrealdb")]
         Driver::SurrealDb => return Ok(false),
         Driver::Postgres => return Ok(false),
     };
@@ -1133,7 +1131,6 @@ async fn fk_set(conn: &mut DriverConn, driver: Driver, enabled: bool) -> Result<
         (Driver::Sqlite, false) => "PRAGMA foreign_keys = OFF",
         (Driver::MySql | Driver::MariaDb, true) => "SET foreign_key_checks = 1",
         (Driver::MySql | Driver::MariaDb, false) => "SET foreign_key_checks = 0",
-        #[cfg(feature = "database-surrealdb")]
         (Driver::SurrealDb, _) => return Err(crate::error::fail("SurrealDB cannot suspend record reference checks")),
         (Driver::Postgres, _) => return Ok(()),
     };
