@@ -755,3 +755,26 @@ async fn surrealkv_reopens_after_shutdown_and_shares_a_single_store() -> laravel
     reopened.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn secure_websocket_connections_reach_the_tls_handshake() -> laravel::Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            drop(socket);
+        }
+    });
+    let db = connect(ConnectionConfig::new(format!(
+        "surreal+wss://dev:handshake-secret@127.0.0.1:{port}/library/main"
+    )))?;
+
+    // The server hangs up instead of answering the handshake. The driver must report that
+    // without waiting for the pool's timeout, and without echoing the password.
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), db.query("RETURN 1").statement())
+        .await
+        .expect("a refused handshake fails promptly")
+        .unwrap_err();
+    assert!(!format!("{error:?}").contains("handshake-secret"), "{error:?}");
+    Ok(())
+}
