@@ -69,6 +69,27 @@ impl<T: SurrealValue + Clone> From<&&Surreal<T>> for Value<'_> {
     }
 }
 
+/// Bind an elapsed time as a native SurrealDB `duration`.
+impl From<std::time::Duration> for Value<'_> {
+    fn from(elapsed: std::time::Duration) -> Self {
+        let native = Native::Duration(surrealdb::types::Duration::from_std(elapsed));
+        Self::Surreal(Some(EncodedSurreal(Arc::new(native))))
+    }
+}
+
+impl Nullable for std::time::Duration {
+    fn null() -> Value<'static> {
+        Value::Surreal(None)
+    }
+}
+
+/// Read a native SurrealDB `duration` column. The SQL drivers have no such type.
+impl super::Decode for std::time::Duration {
+    fn decode(row: &Row, index: usize) -> crate::Result<Self> {
+        row.surreal()?.decode_duration(index)
+    }
+}
+
 /// A native SurrealDB value, encoded by [`Surreal`].
 #[derive(Clone)]
 pub struct EncodedSurreal(Arc<dyn Borrow<Native> + Send + Sync>);

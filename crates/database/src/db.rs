@@ -93,7 +93,7 @@ pub use self::value::{EncodedJson, Nullable, Value};
 pub use self::{
     builder::relate,
     driver::surreal::live::{LiveAction, LiveError, LiveNotification, LiveQuery},
-    record_id::{RecordId, RecordKey},
+    record_id::{RecordId, RecordKey, RecordKeyPart, RecordKeyRange},
     surreal::{EncodedSurreal, Surreal},
 };
 pub use laravel_rust_database_macros::{Embed, FromRow, Json, migrations, query, raw, seeder};

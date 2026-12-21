@@ -28,9 +28,16 @@ pub(super) fn encode(value: &Value<'_>, precision: u8) -> Result<Native, Databas
         Value::Binary(Some(v)) => Native::Bytes(v.to_vec().into()),
         Value::Uuid(Some(v)) => Native::Uuid((*v).into()),
         Value::Ulid(Some(v)) => Native::String(v.to_string()),
-        Value::RecordId(Some(v)) => Native::RecordId(v.native()),
+        Value::RecordId(Some(v)) => Native::RecordId(v.native().map_err(encode_error)?),
         Value::Surreal(Some(value)) => value.value().clone(),
-        Value::RecordIds(Some(ids)) => Native::Array(ids.iter().map(|id| Native::RecordId(id.native())).collect()),
+        Value::RecordIds(Some(ids)) => {
+            let links = ids
+                .iter()
+                .map(|id| id.native().map(Native::RecordId))
+                .collect::<crate::Result<Vec<_>>>()
+                .map_err(encode_error)?;
+            Native::Array(links.into())
+        }
         Value::Json(Some(_)) => encode_json(value.to_json_value().map_err(encode_error)?),
         Value::Decimal(Some(v)) => {
             let s = v.to_string();
@@ -284,6 +291,13 @@ impl SurrealRow {
         }
     }
 
+    pub(crate) fn decode_duration(&self, index: usize) -> crate::Result<std::time::Duration> {
+        match self.get(index) {
+            Native::Duration(duration) => Ok(duration.into_inner()),
+            _ => Err(fail("expected a duration")),
+        }
+    }
+
     pub(crate) fn decode_bytes(&self, index: usize) -> crate::Result<Vec<u8>> {
         match self.get(index) {
             Native::Bytes(bytes) => Ok(bytes.to_vec()),
@@ -318,6 +332,8 @@ impl SurrealRow {
             Native::Time(_) => self.decode_time(index)?.into(),
             Native::Timestamp(_) => self.decode_datetime(index)?.into(),
             Native::Bytes(_) => self.decode_bytes(index)?.into(),
+            // No SQL driver has an elapsed-time type, so a duration stays native.
+            Native::Duration(_) => self.decode_duration(index)?.into(),
             value => Value::json(value.clone().into_json_value()),
         })
     }

@@ -4,6 +4,8 @@
 pub(super) mod application;
 mod auth;
 mod edges;
+#[cfg(feature = "database-surrealdb-mem")]
+mod existing_schemas;
 mod maintenance;
 #[cfg(feature = "database-surrealdb-mem")]
 mod memory;

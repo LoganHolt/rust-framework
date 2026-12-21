@@ -160,6 +160,8 @@ If you have a [bearer grant](https://surrealdb.com/docs/reference/query-language
 
 For a short-lived database token, omit the username and use `?auth_level=token` with a password provider. The provider receives `token` as the username and returns the token used to authenticate with the database. A Cloud management token cannot authenticate database queries. Choose a `max_lifetime` shorter than the token lifetime. The pool asks for a fresh token when it replaces a connection. If an active query encounters an expired session, Laravel reports the error without replaying the query.
 
+To apply table `PERMISSIONS` for a signed-in end user, open a separate connection with that user's record token and `auth_level=token`. Its queries run as that user, so `$auth` rules decide what they see. Laravel never moves a session between identities, and the service connection keeps its own pool. Close the user's connection when the request ends.
+
 <a name="surrealdb-embedded"></a>
 #### Embedded databases
 
@@ -347,7 +349,33 @@ async fn publish(db: &Connection, edition: Edition) -> laravel::Result<Option<Ed
 }
 ```
 
-For integer, string, or UUID keys, use `db::RecordId`. For a compound key, bind the SDK's `surrealdb::types::RecordId` in `db::Surreal` and read it with `SELECT VALUE id` and `select_as::<Surreal<RecordId>>()`. This preserves array and object keys, including any record links within them.
+`db::RecordId` holds integer, string and UUID keys, and compound keys made of lists or named parts. A part may be a boolean, integer, string, UUID, timestamp, record link, or a nested list or object. Give it a range key to select every record between two keys.
+
+```rust
+use laravel::db::{RecordId, RecordKey, RecordKeyPart, RecordKeyRange};
+use std::ops::Bound;
+
+fn reading_key(station: &str, sequence: i64) -> RecordKey {
+    vec![RecordKeyPart::from(station), RecordKeyPart::from(sequence)].into()
+}
+
+let early_readings = RecordId::new(
+    "readings",
+    RecordKeyRange::new(
+        Bound::Included(reading_key("north", 1)),
+        Bound::Excluded(reading_key("north", 9)),
+    ),
+);
+let ids = db
+    .query("SELECT VALUE id FROM $range")
+    .bind_named("range", &early_readings)
+    .select_as::<RecordId>()
+    .await?;
+```
+
+A float, decimal or duration has no exact equality, so Laravel refuses one as a key part. For such a key, bind the SDK's `surrealdb::types::RecordId` in `db::Surreal` and read it with `select_as::<Surreal<RecordId>>()`.
+
+Bind a `std::time::Duration` to store a native `duration`, and read one back with `try_get::<Duration>`. The SQL drivers have no elapsed-time type and refuse it.
 
 - Use `{value}` captures as usual and double literal braces in SurrealQL objects. Laravel reserves `$_p1`, `$_p2` and so on for captures. You may also write those placeholders yourself with `query` and `bind`. Keep `USE` and session options in the connection configuration.
 - A bound `Option::None` becomes `NONE`. Bind `db::Value::json(serde_json::Value::Null)` to store `NULL` where the schema permits it. See [Storing documents](#surrealdb-documents) for how these values affect `MERGE`.
