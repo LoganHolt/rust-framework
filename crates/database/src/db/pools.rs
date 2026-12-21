@@ -241,6 +241,7 @@ impl Pool {
         }
         #[cfg(feature = "database-surrealdb")]
         if let Some(options) = self.options.surrealdb()
+            && !options.borrowed_transport
             && let Some(engine) = options.engine.get()
         {
             let _ = engine.shutdown().await;
@@ -867,6 +868,15 @@ impl Group {
     }
 }
 
+/// Point a record user's pool at the socket the service connection lent it, if any.
+#[cfg(feature = "database-surrealdb")]
+fn on_lent_transport(mut options: DriverOptions, entry: &Entry) -> DriverOptions {
+    if let (Some(transport), Some(surreal)) = (&entry.record_user_transport, options.surrealdb_mut()) {
+        surreal.borrow_transport(transport);
+    }
+    options
+}
+
 fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result<Vec<Arc<Pool>>> {
     let config = &entry.config;
     let expected = entry.driver;
@@ -901,6 +911,8 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
         .into_iter()
         .map(|(source, host)| {
             let options = DriverOptions::resolve(&source, &entry.base_path, host)?;
+            #[cfg(feature = "database-surrealdb")]
+            let options = on_lent_transport(options, entry);
             #[cfg(feature = "database-surrealdb")]
             if let Some(options) = options.surrealdb() {
                 options.check_provider(!isolated && config.password_provider.is_some())?;

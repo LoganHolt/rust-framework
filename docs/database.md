@@ -172,7 +172,7 @@ let titles = db::default_connection()?
     .await?;
 ```
 
-Each call opens a connection of the user's own, signed in before the first query, and closes it when the closure ends. Laravel never moves a session between the service identity and a user. Models and the `db::` functions keep using the service connection, so run the user's queries on the connection passed to the closure. A rejected or expired token fails the first query. Embedded engines don't sign users in and refuse the call.
+The user gets sessions of their own, signed in before the first query and closed when the closure ends. Over WebSocket they share one of the service connection's sockets. Over HTTP they connect for themselves. Laravel never moves a session between the service identity and a user. Models and the `db::` functions keep using the service connection, so run the user's queries on the connection passed to the closure. A rejected or expired token fails the first query. Embedded engines don't sign users in and refuse the call.
 
 <a name="surrealdb-embedded"></a>
 #### Embedded databases

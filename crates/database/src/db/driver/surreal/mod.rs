@@ -28,7 +28,7 @@ use crate::db::transaction::Lifecycle;
 use super::{DatabaseError, DriverResult, DriverResultSet, DriverRow};
 pub(crate) use codec::SurrealRow;
 use error::check;
-pub(crate) use options::Options;
+pub(crate) use options::{Options, SharedTransport};
 
 type Client = surrealdb::Surreal<Any>;
 type Result<T> = std::result::Result<T, DatabaseError>;
@@ -72,6 +72,9 @@ enum Session {
 pub(crate) struct SurrealConn {
     session: Session,
     protocol: Protocol,
+    /// Whether closing this session may shut down the connection under it. An embedded
+    /// store and a borrowed connection both serve other sessions.
+    owns_transport: bool,
 }
 
 fn protocol(reason: &str) -> DatabaseError {
@@ -98,7 +101,10 @@ impl SurrealConn {
             )?);
         }
         let connect = || async move { any::connect((address, config)).await.map_err(DatabaseError::from) };
-        let client = if o.protocol.embedded() {
+        // A clone starts with the identity of the session it was cloned from. Nothing may
+        // query it before the authentication below replaces that identity.
+        let shares_transport = o.protocol.embedded() || options.borrowed_transport;
+        let client = if shares_transport {
             options.engine.get_or_try_init(connect).await?.clone()
         } else {
             connect().await?
@@ -131,7 +137,21 @@ impl SurrealConn {
         Ok(Self {
             session: Session::Idle(client),
             protocol: o.protocol,
+            owns_transport: !shares_transport,
         })
+    }
+
+    /// This session's WebSocket, for a record user's sessions to share.
+    ///
+    /// HTTP has no socket to share, and an embedded engine has no users. A session inside a
+    /// transaction isn't lent, so a user's session can't start from an open transaction.
+    pub(super) fn shareable_transport(&self) -> Option<SharedTransport> {
+        match (&self.session, self.protocol) {
+            (Session::Idle(client), Protocol::Ws | Protocol::Wss) if self.owns_transport => {
+                Some(SharedTransport::of(client))
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn is_closed(&self) -> bool {
@@ -173,7 +193,8 @@ impl SurrealConn {
         };
         // An embedded session shares the pool's store. Shutting it down here
         // would invalidate every other session and erase a memory database.
-        if !self.protocol.embedded() {
+        // A record user's session shares the service's socket in the same way.
+        if self.owns_transport {
             let _ = client.shutdown().await;
         }
     }

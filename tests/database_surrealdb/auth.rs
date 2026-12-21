@@ -434,7 +434,8 @@ async fn a_record_user_reads_only_their_rows_while_the_service_keeps_its_identit
         )
         .statement()
         .await?;
-    let token = sign_in(sign_in_endpoint, sign_in_request).await?;
+    let token = sign_in(sign_in_endpoint.clone(), sign_in_request.clone()).await?;
+    let other_token = sign_in(sign_in_endpoint, sign_in_request.replace("first", "second")).await?;
 
     for scheme in ["surreal+ws", "surreal+http"] {
         url.set_scheme(scheme).unwrap();
@@ -447,6 +448,32 @@ async fn a_record_user_reads_only_their_rows_while_the_service_keeps_its_identit
             .await?;
         assert_eq!(seen_by_both.0, only_the_user, "{scheme}");
         assert_eq!(seen_by_both.1, everyone, "{scheme}");
+
+        // Many users in turn, each on a session of their own, never widen what one may read.
+        for _ in 0..20 {
+            let seen = service.as_record_user(token.clone(), readable_readers).await?;
+            assert_eq!(seen, only_the_user, "{scheme}");
+        }
+        assert_eq!(readable_readers(&service).await?, everyone, "{scheme}");
+
+        // Two users at once stay apart from each other and from the service.
+        let (first, second, service_view) = tokio::join!(
+            service.as_record_user(token.clone(), readable_readers),
+            service.as_record_user(other_token.clone(), readable_readers),
+            readable_readers(&service),
+        );
+        assert_eq!(first?, only_the_user, "{scheme}");
+        assert_eq!(second?, [RecordId::new("readers", "two")], "{scheme}");
+        assert_eq!(service_view?, everyone, "{scheme}");
+
+        // A user's transaction commits on their own session.
+        if scheme == "surreal+ws" {
+            service
+                .as_record_user(token.clone(), async |user| {
+                    user.transaction(async |_| readable_readers(user).await.map(drop)).await
+                })
+                .await?;
+        }
 
         // A rejected token never falls back to the service identity.
         let rejected = service.as_record_user("not-a-token", readable_readers).await;

@@ -144,6 +144,19 @@ impl DriverOptions {
     }
 
     #[cfg(feature = "database-surrealdb")]
+    pub(crate) fn surrealdb_mut(&mut self) -> Option<&mut super::surreal::Options> {
+        match self {
+            Self::SurrealDb(options) => Some(options),
+            #[cfg(any(
+                feature = "database-postgres",
+                feature = "database-mysql",
+                feature = "database-sqlite"
+            ))]
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "database-surrealdb")]
     pub(crate) fn surrealdb(&self) -> Option<&super::surreal::Options> {
         match self {
             Self::SurrealDb(options) => Some(options),

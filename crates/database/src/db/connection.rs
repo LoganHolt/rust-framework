@@ -318,8 +318,11 @@ impl Connection {
     ///
     /// The user gets sessions of their own, signed in with the token before `work` can send a
     /// query. They never borrow this connection's sessions, so the service identity and the
-    /// user's can't be mistaken for each other. Each call opens the user's own connection to the
-    /// server. Laravel closes it when `work` returns, fails, panics, or is cancelled.
+    /// user's can't be mistaken for each other. Over WebSocket they share one of this
+    /// connection's sockets, so signing in costs no new connection. Over HTTP, inside a
+    /// transaction on this connection, and in a test that refreshes the database, they
+    /// connect for themselves. Laravel closes them when `work` returns, fails, panics, or
+    /// is cancelled.
     ///
     /// Run the user's queries on the connection passed to `work`. This handle, the `db::`
     /// functions and models that use the default connection keep the service identity.
@@ -335,13 +338,15 @@ impl Connection {
     /// # Errors
     ///
     /// Fails on other drivers and on embedded engines, when the server rejects the token, or
-    /// with the error `work` returns.
+    /// with the error `work` returns. A query also fails, without being replayed, if the pool
+    /// retires the shared socket while `work` is running.
     #[cfg(feature = "database-surrealdb")]
     pub async fn as_record_user<T, F>(&self, token: impl Into<String>, work: F) -> Result<T>
     where
         F: AsyncFnOnce(&Self) -> Result<T>,
     {
-        let user = Self::new(self.entry.record_user(token.into())?);
+        let transport = self.transport_to_lend().await?;
+        let user = Self::new(self.entry.record_user(token.into(), transport)?);
         let _sessions = RetireOnDrop(&user);
         work(&user).await
     }
@@ -399,6 +404,25 @@ impl Connection {
         let off = super::transaction::ForeignKeysOff::turn_off(&pinned, self.driver()).await?;
         let tx = Transaction::new(self.clone(), pinned, None).await?;
         Ok((tx, off))
+    }
+}
+
+#[cfg(feature = "database-surrealdb")]
+impl Connection {
+    /// One of this connection's open WebSockets, for a record user's sessions to share.
+    ///
+    /// Inside a transaction the pool may have no session to spare, and waiting for one would
+    /// stall the transaction that holds it. The user's sessions connect for themselves then.
+    async fn transport_to_lend(&self) -> Result<Option<super::driver::surreal::SharedTransport>> {
+        if !self.driver().is_surrealdb() || self.in_transaction() {
+            return Ok(None);
+        }
+        let mut service_session = self.lease().await?;
+        let transport = service_session.surreal_shareable_transport();
+        // Nothing ran on this session. Returning it as used would make the pool close the
+        // socket that was just lent.
+        service_session.mark_clean();
+        Ok(transport)
     }
 }
 

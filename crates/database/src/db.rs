@@ -220,6 +220,9 @@ struct Entry {
     diagnostics: Arc<Diagnostics>,
     global_diagnostics: Arc<Diagnostics>,
     lifecycle: Arc<Lifecycle>,
+    /// The service connection's socket, when this entry is a record user's and shares it.
+    #[cfg(feature = "database-surrealdb")]
+    record_user_transport: Option<driver::surreal::SharedTransport>,
 }
 
 impl Entry {
@@ -246,17 +249,20 @@ impl Entry {
             diagnostics: Arc::default(),
             global_diagnostics: Arc::clone(&manager.diagnostics),
             lifecycle: Arc::clone(&manager.lifecycle),
+            #[cfg(feature = "database-surrealdb")]
+            record_user_transport: None,
         })
     }
 
     /// A sibling connection for one end user, signed in with their record `token`.
     ///
     /// It gets pools of its own, so a session never changes identity between the
-    /// service and a user. It keeps the service connection's endpoint, namespace,
+    /// service and a user. Its sessions open on `transport`, the service's socket,
+    /// when there is one to share, and connect for themselves otherwise. It keeps the service connection's endpoint, namespace,
     /// database and TLS settings, and drops everything that belongs to the service
     /// identity: its credentials, password provider, replicas and setup queries.
     #[cfg(feature = "database-surrealdb")]
-    fn record_user(&self, token: String) -> Result<Arc<Self>> {
+    fn record_user(&self, token: String, transport: Option<driver::surreal::SharedTransport>) -> Result<Arc<Self>> {
         use crate::config::database::{Host, Source, SurrealAuthLevel};
 
         if !self.driver.is_surrealdb() {
@@ -306,6 +312,7 @@ impl Entry {
             diagnostics: Arc::default(),
             global_diagnostics: Arc::clone(&self.global_diagnostics),
             lifecycle: Arc::clone(&self.lifecycle),
+            record_user_transport: transport,
         }))
     }
 

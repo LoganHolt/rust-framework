@@ -20,6 +20,21 @@ use super::Client;
 pub(crate) struct Options {
     pub(crate) settings: SurrealOptions,
     pub(crate) engine: Arc<OnceCell<Client>>,
+    /// Whether `engine` is another pool's open connection. A pool that borrows a
+    /// connection opens sessions on it and must never shut it down.
+    pub(crate) borrowed_transport: bool,
+}
+
+/// An open server connection that its pool lends to a record user's sessions,
+/// so signing a user in doesn't cost a new socket.
+#[derive(Clone)]
+pub(crate) struct SharedTransport(Arc<OnceCell<Client>>);
+
+impl SharedTransport {
+    /// Share the connection under `session`. The SDK gives each clone a session of its own.
+    pub(super) fn of(session: &Client) -> Self {
+        Self(Arc::new(OnceCell::new_with(Some(session.clone()))))
+    }
 }
 
 impl Options {
@@ -64,7 +79,14 @@ impl Options {
         Ok(Self {
             settings,
             engine: Arc::new(OnceCell::new()),
+            borrowed_transport: false,
         })
+    }
+
+    /// Open this pool's sessions on `transport` instead of connecting to the server.
+    pub(crate) fn borrow_transport(&mut self, transport: &SharedTransport) {
+        self.engine = Arc::clone(&transport.0);
+        self.borrowed_transport = true;
     }
 
     pub(crate) fn login(&mut self) -> Option<(PasswordRequest, &mut Option<String>)> {

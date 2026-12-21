@@ -314,6 +314,20 @@ pub(crate) enum DriverConn {
 }
 
 impl DriverConn {
+    /// The WebSocket under a SurrealDB session, when it can serve a record user's sessions too.
+    #[cfg(feature = "database-surrealdb")]
+    pub(crate) fn surreal_shareable_transport(&self) -> Option<surreal::SharedTransport> {
+        match self {
+            Self::SurrealDb(conn) => conn.shareable_transport(),
+            #[cfg(any(
+                feature = "database-postgres",
+                feature = "database-mysql",
+                feature = "database-sqlite"
+            ))]
+            _ => None,
+        }
+    }
+
     #[cfg(feature = "database-surrealdb")]
     pub(super) async fn surreal_version(&mut self) -> crate::Result<String> {
         match self {
