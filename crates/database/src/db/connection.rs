@@ -313,6 +313,39 @@ impl Connection {
         self.entry.pools().close().await;
     }
 
+    /// Run `work` as the end user who owns the SurrealDB record `token`, so table `PERMISSIONS`
+    /// and `$auth` rules decide what its queries see and change.
+    ///
+    /// The user gets sessions of their own, signed in with the token before `work` can send a
+    /// query. They never borrow this connection's sessions, so the service identity and the
+    /// user's can't be mistaken for each other. Each call opens the user's own connection to the
+    /// server. Laravel closes it when `work` returns, fails, panics, or is cancelled.
+    ///
+    /// Run the user's queries on the connection passed to `work`. This handle, the `db::`
+    /// functions and models that use the default connection keep the service identity.
+    ///
+    /// ```no_run
+    /// # async fn example(db: laravel::db::Connection, token: String) -> laravel::Result<()> {
+    /// let titles = db
+    ///     .as_record_user(token, async |reader| reader.table("books").pluck::<String>("title").await)
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails on other drivers and on embedded engines, when the server rejects the token, or
+    /// with the error `work` returns.
+    #[cfg(feature = "database-surrealdb")]
+    pub async fn as_record_user<T, F>(&self, token: impl Into<String>, work: F) -> Result<T>
+    where
+        F: AsyncFnOnce(&Self) -> Result<T>,
+    {
+        let user = Self::new(self.entry.record_user(token.into())?);
+        let _sessions = RetireOnDrop(&user);
+        work(&user).await
+    }
+
     /// Start a raw SQL query with the backend's own placeholders, `$1` on PostgreSQL and `?` on MySQL
     /// and SQLite. Bind a value for each with [`Query::bind`]. SurrealQL uses `$_p1`, `$_p2`,
     /// and so on, or you can pass named parameters to `Query::bind_named`.
@@ -366,6 +399,19 @@ impl Connection {
         let off = super::transaction::ForeignKeysOff::turn_off(&pinned, self.driver()).await?;
         let tx = Transaction::new(self.clone(), pinned, None).await?;
         Ok((tx, off))
+    }
+}
+
+/// Closes a record user's pools when their work ends for any reason. A cancelled or
+/// panicking future skips code after an `await`, and a signed-in session must not outlive
+/// the work it was opened for. Sessions still checked out close as they are returned.
+#[cfg(feature = "database-surrealdb")]
+struct RetireOnDrop<'a>(&'a Connection);
+
+#[cfg(feature = "database-surrealdb")]
+impl Drop for RetireOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.entry.pools().retire();
     }
 }
 

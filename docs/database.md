@@ -160,7 +160,19 @@ If you have a [bearer grant](https://surrealdb.com/docs/reference/query-language
 
 For a short-lived database token, omit the username and use `?auth_level=token` with a password provider. The provider receives `token` as the username and returns the token used to authenticate with the database. A Cloud management token cannot authenticate database queries. Choose a `max_lifetime` shorter than the token lifetime. The pool asks for a fresh token when it replaces a connection. If an active query encounters an expired session, Laravel reports the error without replaying the query.
 
-To apply table `PERMISSIONS` for a signed-in end user, open a separate connection with that user's record token and `auth_level=token`. Its queries run as that user, so `$auth` rules decide what they see. Laravel never moves a session between identities, and the service connection keeps its own pool. Close the user's connection when the request ends.
+To apply table `PERMISSIONS` for a signed-in end user, pass that user's [record access](https://surrealdb.com/docs/reference/query-language/statements/define/access) token to `as_record_user`. Queries on the connection it gives you run as that user, so `$auth` rules decide what they see and change.
+
+```rust
+use laravel::db;
+
+let titles = db::default_connection()?
+    .as_record_user(token, async |reader| {
+        reader.table("books").pluck::<String>("title").await
+    })
+    .await?;
+```
+
+Each call opens a connection of the user's own, signed in before the first query, and closes it when the closure ends. Laravel never moves a session between the service identity and a user. Models and the `db::` functions keep using the service connection, so run the user's queries on the connection passed to the closure. A rejected or expired token fails the first query. Embedded engines don't sign users in and refuse the call.
 
 <a name="surrealdb-embedded"></a>
 #### Embedded databases

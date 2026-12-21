@@ -249,6 +249,66 @@ impl Entry {
         })
     }
 
+    /// A sibling connection for one end user, signed in with their record `token`.
+    ///
+    /// It gets pools of its own, so a session never changes identity between the
+    /// service and a user. It keeps the service connection's endpoint, namespace,
+    /// database and TLS settings, and drops everything that belongs to the service
+    /// identity: its credentials, password provider, replicas and setup queries.
+    #[cfg(feature = "database-surrealdb")]
+    fn record_user(&self, token: String) -> Result<Arc<Self>> {
+        use crate::config::database::{Host, Source, SurrealAuthLevel};
+
+        if !self.driver.is_surrealdb() {
+            return Err(crate::error::fail(
+                "only a SurrealDB connection can run queries as a record user",
+            ));
+        }
+        // The user's writes must reach the same server as the service's writes.
+        let writer_address = self
+            .config
+            .write
+            .iter()
+            .flat_map(|write| &write.hosts)
+            .find_map(|host| match host {
+                Host::Address(address) => Some(address.as_str()),
+                Host::Url(_) => None,
+            });
+        let service = driver::surreal::Options::resolve(&self.writer_source(), &self.base_path, writer_address)?;
+        let mut user = service.settings;
+        if user.protocol.embedded() {
+            return Err(crate::error::fail(
+                "an embedded SurrealDB engine doesn't sign users in, so it can't run queries as a record user",
+            ));
+        }
+        user.auth_level = SurrealAuthLevel::Token;
+        user.token = Some(token);
+        user.username = None;
+        user.password = None;
+        user.bearer_access = None;
+        user.bearer_key = None;
+
+        let mut config = self.config.clone();
+        config.source = Source::SurrealDb(user);
+        config.password_provider = None;
+        config.read = None;
+        config.write = None;
+        config.init_sql = Vec::new();
+
+        static NEXT_USER_ID: AtomicU64 = AtomicU64::new(1 << 62);
+        Ok(Arc::new(Self {
+            id: NEXT_USER_ID.fetch_add(1, Ordering::Relaxed),
+            name: "record-user".into(),
+            driver: self.driver,
+            pools: Mutex::new(Arc::new(Pools::new(Mode::Configured, &config))),
+            config,
+            base_path: self.base_path.clone(),
+            diagnostics: Arc::default(),
+            global_diagnostics: Arc::clone(&self.global_diagnostics),
+            lifecycle: Arc::clone(&self.lifecycle),
+        }))
+    }
+
     fn pools(&self) -> Arc<Pools> {
         Arc::clone(&self.pools.lock().unwrap_or_else(PoisonError::into_inner))
     }

@@ -344,3 +344,11 @@ async fn geometry_points_bind_and_decode_as_geojson() -> laravel::Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn an_embedded_engine_cannot_run_queries_as_a_record_user() -> laravel::Result<()> {
+    let db = memory()?;
+    let refused = db.as_record_user("a-token", async |_user| Ok(())).await;
+    assert!(refused.is_err());
+    Ok(())
+}

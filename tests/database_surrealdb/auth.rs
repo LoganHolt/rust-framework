@@ -405,3 +405,69 @@ async fn a_new_session_requests_a_fresh_database_token_after_expiry() -> laravel
     admin.query("REMOVE USER token_reader ON DATABASE").statement().await?;
     Ok(())
 }
+
+/// The record IDs a connection's identity may read from the `readers` table.
+async fn readable_readers(db: &Connection) -> laravel::Result<Vec<RecordId>> {
+    db.query("SELECT VALUE id FROM readers ORDER BY id")
+        .select_as::<RecordId>()
+        .await
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable 4.1 server in LARAVEL_TEST_SURREALDB_URL"]
+async fn a_record_user_reads_only_their_rows_while_the_service_keeps_its_identity() -> laravel::Result<()> {
+    let mut url = url()?;
+    let (namespace, database) = url.path().trim_start_matches('/').split_once('/').unwrap();
+    let sign_in_request =
+        serde_json::json!({"ns": namespace, "db": database, "ac": "catalog", "code": "first"}).to_string();
+    let sign_in_endpoint = format!("http://{}:{}/signin", url.host_str().unwrap(), url.port().unwrap());
+    let everyone = [RecordId::new("readers", "one"), RecordId::new("readers", "two")];
+    let only_the_user = [RecordId::new("readers", "one")];
+
+    let admin = connect(ConnectionConfig::new(url.to_string()))?;
+    admin
+        .query(
+            "DEFINE TABLE readers PERMISSIONS FOR select WHERE id = $auth.id;
+         CREATE readers:one SET passcode = 'first';
+         CREATE readers:two SET passcode = 'second';
+         DEFINE ACCESS catalog ON DATABASE TYPE RECORD SIGNIN (SELECT * FROM readers WHERE passcode = $code)",
+        )
+        .statement()
+        .await?;
+    let token = sign_in(sign_in_endpoint, sign_in_request).await?;
+
+    for scheme in ["surreal+ws", "surreal+http"] {
+        url.set_scheme(scheme).unwrap();
+        let service = connect(ConnectionConfig::new(url.to_string()))?;
+
+        let seen_by_both = service
+            .as_record_user(token.clone(), async |user| {
+                Ok((readable_readers(user).await?, readable_readers(&service).await?))
+            })
+            .await?;
+        assert_eq!(seen_by_both.0, only_the_user, "{scheme}");
+        assert_eq!(seen_by_both.1, everyone, "{scheme}");
+
+        // A rejected token never falls back to the service identity.
+        let rejected = service.as_record_user("not-a-token", readable_readers).await;
+        assert!(rejected.is_err(), "{scheme}");
+
+        // Abandoning the user's work midway leaves the service's sessions untouched.
+        for _ in 0..10 {
+            let abandoned = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                service.as_record_user(token.clone(), async |user| {
+                    readable_readers(user).await?;
+                    std::future::pending::<laravel::Result<()>>().await
+                }),
+            )
+            .await;
+            assert!(abandoned.is_err(), "{scheme}");
+        }
+        for _ in 0..service.configuration().max_connections {
+            assert_eq!(readable_readers(&service).await?, everyone, "{scheme}");
+        }
+        service.close().await;
+    }
+    Ok(())
+}
