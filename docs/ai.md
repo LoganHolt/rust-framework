@@ -124,7 +124,7 @@ AI support is an optional Cargo feature so applications that do not use it pay z
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.4", features = ["ai"] }
+laravel-rust = { version = "1", features = ["ai"] }
 ```
 
 If you are following the [SurrealDB guide](database.md#surrealdb), add `ai` to the existing feature list. Keep the same dependency source and database features.

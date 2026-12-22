@@ -76,7 +76,7 @@ Search is an optional Cargo feature. Enable `search` on `laravel-rust` in your a
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.4", features = ["database-postgres", "search"] }
+laravel-rust = { version = "1", features = ["database-postgres", "search"] }
 ```
 
 If you are following the [SurrealDB guide](database.md#surrealdb), add `search` to the existing feature list. Keep the same dependency source and database features.
