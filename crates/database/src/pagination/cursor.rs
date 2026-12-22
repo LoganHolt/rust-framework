@@ -263,6 +263,8 @@ fn to_json(value: &Value<'static>) -> Json {
         Value::Decimal(Some(value)) => tagged("decimal", value.to_string()),
         Value::Uuid(Some(value)) => tagged("uuid", value.to_string()),
         Value::Ulid(Some(value)) => tagged("ulid", value.to_string()),
+        #[cfg(feature = "database-surrealdb")]
+        Value::RecordId(Some(id)) => serde_json::json!({ "record": id }),
         _ => Json::Null,
     }
 }
@@ -278,6 +280,12 @@ fn from_json(json: Json) -> Option<Value<'static>> {
             (None, None) => number.as_f64()?.into(),
         },
         Json::String(value) => Value::Text(Some(Cow::Owned(value))),
+        #[cfg(feature = "database-surrealdb")]
+        Json::Object(mut object) if object.len() == 1 && object.contains_key("record") => {
+            serde_json::from_value::<crate::db::RecordId>(object.remove("record")?)
+                .ok()?
+                .into()
+        }
         Json::Object(object) => {
             let (tag, Json::String(value)) = object.into_iter().next()? else {
                 return None;

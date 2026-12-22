@@ -492,7 +492,7 @@ impl<M: Model> IntoFuture for CreateBuilder<M> {
 /// Runs `work` in a transaction on `connection`. The function names no model, so it compiles once
 /// for every model.
 async fn in_transaction(connection: Connection, work: BoxFuture<'_, Result<()>>) -> Result<()> {
-    connection.transaction(async move |_| work.await).await
+    connection.atomic_write(work).await
 }
 
 impl<M: Model> std::fmt::Debug for CreateBuilder<M> {
@@ -674,8 +674,9 @@ pub(super) const PASS_PARENTS: &str = "create a parent first and pass it by refe
 
 /// Several creates of model `M` that run in one transaction and return the models in order.
 ///
-/// Inside an existing transaction, the creates run in a savepoint. Build one with `create!([..])`
-/// or a query's [`create_many`](crate::db::Builder::create_many).
+/// Inside an existing transaction, the creates run in a savepoint where supported.
+/// SurrealDB joins the transaction and requires a full rollback if the group fails.
+/// Build one with `create!([..])` or a query's [`create_many`](crate::db::Builder::create_many).
 ///
 /// ```no_run
 /// # use laravel::model::{HasMany, model};
@@ -730,7 +731,7 @@ impl<M: Model> IntoFuture for CreateMany<M> {
                 None => on::<M>().connection()?,
             };
             connection
-                .transaction(async move |_| {
+                .atomic_write(async move {
                     let mut created = Vec::with_capacity(creates.len());
                     for create in creates {
                         created.push(create.run().await?);

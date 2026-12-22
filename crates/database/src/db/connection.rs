@@ -138,7 +138,9 @@ impl Connection {
             Enclosing::Outside => Ok(None),
             Enclosing::Joins(frame) => Ok(Joined::from_frame(frame)),
             Enclosing::OtherTask => {
-                let query = sql.map_or_else(|| "this query".to_owned(), |sql| format!("the query `{sql}`"));
+                let query = sql
+                    .filter(|_| !self.driver().is_surrealdb())
+                    .map_or_else(|| "this query".to_owned(), |sql| format!("the query `{sql}`"));
                 Err(crate::error::fail(format!(
                     "database connection `{}` has a transaction open in another task, such as the one that \
                          spawned this task, and {query} can't join it from here; await the work inside the \
@@ -189,7 +191,8 @@ impl Connection {
     ///
     /// Queries on this connection that don't go through the transaction join it only while this task
     /// runs its [`scope`](Transaction::scope). Inside a transaction already open on this connection,
-    /// this method begins a savepoint, which commits with the outer transaction.
+    /// this method begins a savepoint, which commits with the outer transaction. SurrealDB
+    /// rejects a nested begin and leaves the outer transaction open.
     ///
     /// # Errors
     ///
@@ -224,7 +227,7 @@ impl Connection {
     /// The transaction commits when the callback returns `Ok`, and rolls back when it returns an
     /// error. Queries on this connection that don't go through `tx` join the transaction while the
     /// callback runs. Inside a transaction already open on this connection, the callback runs in a
-    /// savepoint.
+    /// savepoint. SurrealDB rejects nested transactions because it has no savepoints.
     ///
     /// # Errors
     ///
@@ -252,8 +255,10 @@ impl Connection {
     where
         F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T> + Clone,
     {
-        let (attempts, retryable) = self.retry_policy(attempts);
-        super::transaction::run(attempts, || self.begin(), callback, retryable).await
+        self.retry_transaction(attempts, move || {
+            super::transaction::run_once(self.begin(), callback.clone())
+        })
+        .await
     }
 
     /// Send this connection's reads to the writer for the rest of the current request or command.
@@ -308,8 +313,46 @@ impl Connection {
         self.entry.pools().close().await;
     }
 
+    /// Run `work` as the end user who owns the SurrealDB record `token`, so table `PERMISSIONS`
+    /// and `$auth` rules decide what its queries see and change.
+    ///
+    /// The user gets sessions of their own, signed in with the token before `work` can send a
+    /// query. They never borrow this connection's sessions, so the service identity and the
+    /// user's can't be mistaken for each other. Over WebSocket they share one of this
+    /// connection's sockets, so signing in costs no new connection. Over HTTP and inside a
+    /// transaction on this connection they connect for themselves. Laravel closes them when
+    /// `work` returns, fails, panics, or is cancelled.
+    ///
+    /// Run the user's queries on the connection passed to `work`. This handle, the `db::`
+    /// functions and models that use the default connection keep the service identity.
+    ///
+    /// ```no_run
+    /// # async fn example(db: laravel::db::Connection, token: String) -> laravel::Result<()> {
+    /// let titles = db
+    ///     .as_record_user(token, async |reader| reader.table("books").pluck::<String>("title").await)
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails on other drivers and on embedded engines, when the server rejects the token, or
+    /// with the error `work` returns. A query also fails, without being replayed, if the pool
+    /// retires the shared socket while `work` is running.
+    #[cfg(feature = "database-surrealdb")]
+    pub async fn as_record_user<T, F>(&self, token: impl Into<String>, work: F) -> Result<T>
+    where
+        F: AsyncFnOnce(&Self) -> Result<T>,
+    {
+        let transport = self.transport_to_lend().await?;
+        let user = Self::new(self.entry.record_user(token.into(), transport)?);
+        let _sessions = RetireOnDrop(&user);
+        work(&user).await
+    }
+
     /// Start a raw SQL query with the backend's own placeholders, `$1` on PostgreSQL and `?` on MySQL
-    /// and SQLite. Bind a value for each with [`Query::bind`].
+    /// and SQLite. Bind a value for each with [`Query::bind`]. SurrealQL uses `$_p1`, `$_p2`,
+    /// and so on, or you can pass named parameters to `Query::bind_named`.
     ///
     /// The method that runs the query decides whether it reads from a replica or the writer. Wrap SQL
     /// built at run time in [`AssertSqlSafe`](super::AssertSqlSafe), and never build it from user
@@ -319,13 +362,23 @@ impl Connection {
         Query::new(Source::Connection(self.clone()), sql)
     }
 
-    /// Return the writer's version string, such as `8.4.3` on MySQL. Each call runs a query.
+    /// Return the writer's version string, such as `8.4.3` on MySQL. Each call runs a query
+    /// on SQL databases or asks the SurrealDB server for its version through the SDK.
     ///
     /// # Errors
     ///
     /// Returns an error when the query fails, or the server returns no version.
     pub async fn server_version(&self) -> Result<String> {
         let sql = match self.driver() {
+            #[cfg(feature = "database-surrealdb")]
+            Driver::SurrealDb => {
+                if let Some(joined) = self.joined(None)? {
+                    return joined.pinned.lock().await?.surreal_version().await;
+                }
+                return self.lease().await?.surreal_version().await;
+            }
+            #[cfg(not(feature = "database-surrealdb"))]
+            Driver::SurrealDb => crate::db::surrealdb_is_disabled(),
             Driver::Sqlite => "SELECT sqlite_version()",
             Driver::Postgres | Driver::MySql | Driver::MariaDb => "SELECT version()",
         };
@@ -352,6 +405,38 @@ impl Connection {
         let off = super::transaction::ForeignKeysOff::turn_off(&pinned, self.driver()).await?;
         let tx = Transaction::new(self.clone(), pinned, None).await?;
         Ok((tx, off))
+    }
+}
+
+#[cfg(feature = "database-surrealdb")]
+impl Connection {
+    /// One of this connection's open WebSockets, for a record user's sessions to share.
+    ///
+    /// Inside a transaction the pool may have no session to spare, and waiting for one would
+    /// stall the transaction that holds it. The user's sessions connect for themselves then.
+    async fn transport_to_lend(&self) -> Result<Option<super::driver::surreal::SharedTransport>> {
+        if !self.driver().is_surrealdb() || self.in_transaction() {
+            return Ok(None);
+        }
+        let mut service_session = self.lease().await?;
+        let transport = service_session.surreal_shareable_transport();
+        // Nothing ran on this session. Returning it as used would make the pool close the
+        // socket that was just lent.
+        service_session.mark_clean();
+        Ok(transport)
+    }
+}
+
+/// Closes a record user's pools when their work ends for any reason. A cancelled or
+/// panicking future skips code after an `await`, and a signed-in session must not outlive
+/// the work it was opened for. Sessions still checked out close as they are returned.
+#[cfg(feature = "database-surrealdb")]
+struct RetireOnDrop<'a>(&'a Connection);
+
+#[cfg(feature = "database-surrealdb")]
+impl Drop for RetireOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.entry.pools().retire();
     }
 }
 

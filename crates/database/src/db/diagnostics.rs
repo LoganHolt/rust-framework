@@ -33,7 +33,8 @@ pub struct QueryInfo {
     pub connection: String,
     /// The connection's SQL dialect, which tells MariaDB from MySQL.
     pub driver: Driver,
-    /// The SQL as sent, with placeholders and without bound values.
+    /// The SQL as sent, with placeholders and without bound values. For SurrealQL, before-query
+    /// guards see the original text, while listeners and query errors receive redacted text.
     pub sql: String,
     /// The bound values, in placeholder order.
     pub bindings: Vec<Binding>,
@@ -50,6 +51,14 @@ pub struct QueryInfo {
 }
 
 impl QueryInfo {
+    fn for_diagnostics(&self) -> Self {
+        let mut info = self.clone();
+        if info.driver.is_surrealdb() {
+            info.sql = super::sanitize::sanitize(&info.sql, info.driver).unwrap_or_else(|| "[omitted]".into());
+        }
+        info
+    }
+
     /// The query's error, located where the application built the query.
     pub(super) fn error(&self, error: DatabaseError) -> crate::Error {
         let reason = match error.as_server_error() {
@@ -58,7 +67,7 @@ impl QueryInfo {
         };
         let context = QueryError {
             reason,
-            query: self.clone(),
+            query: self.for_diagnostics(),
         };
 
         self.locate(crate::Error::wrap(error, context).stating_its_causes())
@@ -179,8 +188,18 @@ impl Entry {
     }
 
     pub(super) fn record_query(&self, info: &QueryInfo) {
-        for listener in self.hooks(|hooks| &hooks.listeners) {
-            listener(info);
+        let listeners = self.hooks(|hooks| &hooks.listeners);
+        if !listeners.is_empty() {
+            let sanitized;
+            let info = if info.driver.is_surrealdb() {
+                sanitized = info.for_diagnostics();
+                &sanitized
+            } else {
+                info
+            };
+            for listener in listeners {
+                listener(info);
+            }
         }
     }
 

@@ -765,11 +765,15 @@ async fn aggregates_and_count_filters(app: Application) -> laravel::Result<()> {
         let latest = members[..3].iter().map(|member| member.created_at).max();
         assert_eq!(teams[2].members.max(Member::created_at), latest);
         assert_eq!(sql.len(), 3, "exists/min/max inline into the main select: {sql:#?}");
+        let driver = db::default_connection()?.driver();
         assert!(
-            sql[0].contains("exists ("),
+            if driver.is_surrealdb() {
+                sql[0].contains("SELECT * FROM") && sql[0].contains("LIMIT ?") && sql[0].contains("> ?")
+            } else {
+                sql[0].contains("exists (")
+            },
             "with_exists inlines a correlated exists subquery: {sql:#?}"
         );
-        let driver = db::default_connection()?.driver();
         if matches!(driver, db::Driver::MySql | db::Driver::MariaDb) {
             assert_eq!(
                 sql[0].matches("order by").count(),

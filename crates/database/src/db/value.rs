@@ -14,12 +14,14 @@ use crate::numeric::Decimal;
 /// A value to bind to a query, which keeps its SQL type even when it's NULL.
 ///
 /// Every type `Query::bind` and `db::query!` accept converts into a `Value`, including references
-/// and `Option`s, with `None` as a typed NULL. Bytes bind as binary. Collections of
-/// [`JsonElement`](super::JsonElement) types, and types that derive `db::Json`, bind as JSON.
+/// and `Option`s, with `None` as a typed NULL on SQL databases or `NONE` on SurrealDB. Bytes
+/// bind as binary. Collections of [`JsonElement`](super::JsonElement) types, and types that
+/// derive `db::Json`, bind as JSON.
 ///
 /// Dates and times keep their instant, not the timezone they were shown in. Connections run in UTC,
 /// so a value stored without a timezone is a UTC time. PostgreSQL and MySQL keep times to the
-/// microsecond, and SQLite's text format keeps nanoseconds.
+/// microsecond. SQLite's text format keeps nanoseconds. SurrealDB uses the connection's
+/// time precision, up to nine fractional digits.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Value<'a> {
@@ -54,12 +56,22 @@ pub enum Value<'a> {
     /// JSON or SQL NULL. Build it with [`Value::json`]. If serialization failed, the query
     /// returns that error when it executes.
     Json(Option<EncodedJson>),
-    /// A UUID, native on PostgreSQL and text on MySQL and SQLite.
+    /// A UUID, stored as `uuid` on PostgreSQL and SurrealDB and as text on MySQL and SQLite.
     Uuid(Option<Uuid>),
     /// A ULID stored as text.
     Ulid(Option<Ulid>),
     /// A vector embedding or SQL NULL, on PostgreSQL with pgvector and on MariaDB 11.7 or later.
+    /// On SurrealDB, a vector embedding or `NONE`.
     Vector(Option<Cow<'a, [f32]>>),
+    /// A table-qualified SurrealDB record identity or `NONE`.
+    #[cfg(feature = "database-surrealdb")]
+    RecordId(Option<Box<super::RecordId>>),
+    /// A list of table-qualified SurrealDB record IDs or `NONE`.
+    #[cfg(feature = "database-surrealdb")]
+    RecordIds(Option<Cow<'a, [super::RecordId]>>),
+    /// A value encoded by the SurrealDB SDK using [`Surreal`](super::Surreal).
+    #[cfg(feature = "database-surrealdb")]
+    Surreal(Option<super::EncodedSurreal>),
 }
 
 impl Value<'_> {
@@ -105,10 +117,19 @@ impl Value<'_> {
             Self::Uuid(value) => Value::Uuid(value),
             Self::Ulid(value) => Value::Ulid(value),
             Self::Vector(value) => Value::Vector(value.map(|value| Cow::Owned(value.into_owned()))),
+            #[cfg(feature = "database-surrealdb")]
+            Self::RecordId(value) => Value::RecordId(value),
+            #[cfg(feature = "database-surrealdb")]
+            Self::RecordIds(value) => Value::RecordIds(value.map(|value| Cow::Owned(value.into_owned()))),
+            #[cfg(feature = "database-surrealdb")]
+            Self::Surreal(value) => Value::Surreal(value),
         }
     }
 
-    pub(crate) const fn is_null(&self) -> bool {
+    /// Whether this is a missing binding (`NULL` in SQL or `NONE` in SurrealDB).
+    /// A JSON document containing `null` is still a value.
+    #[must_use]
+    pub const fn is_null(&self) -> bool {
         match self {
             Self::Boolean(value) => value.is_none(),
             Self::SmallInteger(value) => value.is_none(),
@@ -128,6 +149,12 @@ impl Value<'_> {
             Self::Uuid(value) => value.is_none(),
             Self::Ulid(value) => value.is_none(),
             Self::Vector(value) => value.is_none(),
+            #[cfg(feature = "database-surrealdb")]
+            Self::RecordId(value) => value.is_none(),
+            #[cfg(feature = "database-surrealdb")]
+            Self::RecordIds(value) => value.is_none(),
+            #[cfg(feature = "database-surrealdb")]
+            Self::Surreal(value) => value.is_none(),
         }
     }
 
@@ -174,6 +201,15 @@ impl Value<'_> {
             Self::Uuid(value) => serde_json::to_value(value),
             Self::Ulid(value) => serde_json::to_value(value),
             Self::Vector(value) => serde_json::to_value(value),
+            #[cfg(feature = "database-surrealdb")]
+            Self::RecordId(value) => serde_json::to_value(value),
+            #[cfg(feature = "database-surrealdb")]
+            Self::RecordIds(value) => serde_json::to_value(value),
+            #[cfg(feature = "database-surrealdb")]
+            Self::Surreal(value) => Ok(value
+                .as_ref()
+                .map(|v| v.value().clone().into_json_value())
+                .unwrap_or_default()),
         };
 
         Ok(JsonPayload::Value(value?))
@@ -462,6 +498,8 @@ macro_rules! buffer {
 
 buffer!(String, str, Text);
 buffer!(Vec<u8>, [u8], Binary);
+#[cfg(feature = "database-surrealdb")]
+buffer!(Vec<super::RecordId>, [super::RecordId], RecordIds);
 
 impl<const N: usize> Nullable for [u8; N] {
     fn null() -> Value<'static> {

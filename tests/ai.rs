@@ -1,5 +1,8 @@
 //! End-to-end integration tests for `laravel::ai`.
 
+#[cfg(feature = "database-surrealdb")]
+mod support;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2066,21 +2069,43 @@ async fn custom_provider_driver_registered_via_app_ai_extend() {
 }
 
 // ---------------------------------------------------------------------------
-// 8. Database conversations (SQLite)
+// 8. Database conversations (SQLite and SurrealDB)
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "database-sqlite")]
 #[tokio::test]
 async fn database_conversations_persist_turns_and_enforce_ownership() {
+    conversation_contract("sqlite::memory:", false).await
+}
+
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test]
+async fn surrealdb_conversations_persist_turns_and_enforce_ownership() {
+    conversation_contract("surreal+mem://test/conversations", false).await
+}
+
+#[cfg(feature = "database-surrealdb")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_SURREALDB_URL pointing to a disposable root instance"]
+async fn surrealdb_server_stores_turns_and_batches_embeddings() -> laravel::Result<()> {
+    conversation_contract(support::surreal_url("turns")?.as_str(), true).await;
+    conversation_helper_contract(support::surreal_url("resume")?.as_str()).await;
+    text_vector_query(support::surreal_url("embeddings")?.as_str()).await;
+    Ok(())
+}
+
+#[cfg(any(feature = "database-sqlite", feature = "database-surrealdb"))]
+async fn conversation_contract(url: &str, reconnect: bool) {
+    let url = url.to_owned();
     use laravel::config::database::ConnectionConfig;
     use laravel::time::ToSpan;
 
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_config(|config, _| {
+        .with_config(move |config, _| {
             config.set(Ai::default());
             config.database.default = "primary".into();
-            let mut conn = ConnectionConfig::new("sqlite::memory:");
+            let mut conn = ConnectionConfig::new(url);
             conn.max_connections = 1;
             config.database.connections.insert("primary".into(), conn);
         })
@@ -2159,6 +2184,10 @@ async fn database_conversations_persist_turns_and_enforce_ownership() {
         assert!(assistant_meta["provider"].is_string());
         assert!(assistant_meta["model"].is_string());
 
+        if reconnect {
+            laravel::db::default_connection().unwrap().disconnect();
+        }
+
         // Turn 2: continue the same conversation and verify prior messages were loaded...
         let turn2 = ai::agent("Remember the user's name.")
             .for_user(&alice)
@@ -2172,6 +2201,14 @@ async fn database_conversations_persist_turns_and_enforce_ownership() {
             "expected turn 1 history to be loaded: {:?}",
             turn2.messages
         );
+
+        let history = turn2.messages.iter().map(|message| message.text()).collect::<Vec<_>>();
+        let greeting = history.iter().position(|text| text.contains("Hi, I'm Alice.")).unwrap();
+        let reply = history
+            .iter()
+            .position(|text| text.contains("Nice to meet you, Alice!"))
+            .unwrap();
+        assert!(greeting < reply);
 
         // Ownership check: Bob (or a different `(type, id)` tuple) gets 404...
         let err = ai::agent("Remember the user's name.")
@@ -4578,14 +4615,24 @@ async fn similarity_search_tool_and_into_vector_sql_compilation() {
 #[cfg(feature = "database")]
 #[tokio::test]
 async fn database_text_vector_query_auto_embeds_with_caching_and_deduplication() {
-    let url = match std::env::var("LARAVEL_TEST_POSTGRES_URL") {
-        Ok(url) if !url.is_empty() => url,
-        _ => return,
-    };
+    if let Ok(url) = std::env::var("LARAVEL_TEST_POSTGRES_URL")
+        && !url.is_empty()
+    {
+        text_vector_query(&url).await;
+    }
+}
 
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test]
+async fn surrealdb_text_vector_query_auto_embeds_with_caching_and_deduplication() {
+    text_vector_query("surreal+mem://test/embeddings").await;
+}
+
+#[cfg(feature = "database")]
+async fn text_vector_query(url: &str) {
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_env("DATABASE_URL", &url)
+        .with_env("DATABASE_URL", url)
         .with_config(|config, _| {
             let mut ai_cfg = Ai::default();
             ai_cfg.add_provider("laravel-cloud", LaravelCloud::default().embedding_dimensions(8));
@@ -4596,20 +4643,25 @@ async fn database_text_vector_query_auto_embeds_with_caching_and_deduplication()
     app.scope(async || {
         let fake = ai::fake_embeddings();
 
-        // Ensure pgvector and a temporary test table exist...
-        let _ = laravel::db::query!("CREATE EXTENSION IF NOT EXISTS vector")
-            .statement()
-            .await;
-        laravel::db::query!("DROP TABLE IF EXISTS ai_embedding_test_docs")
-            .statement()
+        // Ensure pgvector is installed on PostgreSQL and recreate the temporary test table...
+        let connection = laravel::db::default_connection().unwrap();
+        if connection.driver() == laravel::db::Driver::Postgres {
+            connection.schema().ensure_vector_extension().await.unwrap();
+        }
+        connection
+            .schema()
+            .drop_if_exists("ai_embedding_test_docs")
             .await
             .unwrap();
-        laravel::db::query!(
-            "CREATE TABLE ai_embedding_test_docs (id BIGSERIAL PRIMARY KEY, title TEXT NOT NULL, embedding vector(8))"
-        )
-        .statement()
-        .await
-        .unwrap();
+        connection
+            .schema()
+            .create("ai_embedding_test_docs", |table| {
+                table.id();
+                table.text("title");
+                table.vector("embedding", 8);
+            })
+            .await
+            .unwrap();
 
         #[laravel::model::model(table = "ai_embedding_test_docs")]
         struct Article {
@@ -4668,9 +4720,45 @@ async fn database_text_vector_query_auto_embeds_with_caching_and_deduplication()
         };
         assert_eq!(rows, &json!([{"id": 1, "title": "Napa Guide"}]));
 
-        let _ = laravel::db::query!("DROP TABLE IF EXISTS ai_embedding_test_docs")
-            .statement()
-            .await;
+        if connection.driver().is_surrealdb() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let attempts = AtomicUsize::new(0);
+            let matches = connection
+                .transaction_with_attempts(3, async |tx| {
+                    let titles: Vec<String> = connection
+                        .table("ai_embedding_test_docs")
+                        .select(["title"])
+                        .similar_to("embedding", "Rust web framework", 0.9)
+                        .get()
+                        .await?;
+
+                    // A second writer wins the first attempt after we've embedded the query...
+                    tx.query("UPDATE ai_embedding_test_docs:2 SET title = 'Rust'")
+                        .statement()
+                        .await?;
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        connection
+                            .clone()
+                            .outside_transaction()
+                            .query("UPDATE ai_embedding_test_docs:2 SET title = 'Revised Guide'")
+                            .statement()
+                            .await?;
+                    }
+                    Ok(titles)
+                })
+                .await
+                .unwrap();
+            assert_eq!(attempts.into_inner(), 2);
+            assert_eq!(matches, ["Revised Guide"]);
+            fake.assert_generated_times(2);
+        }
+
+        connection
+            .schema()
+            .drop_if_exists("ai_embedding_test_docs")
+            .await
+            .unwrap();
     })
     .await;
 }
@@ -6664,14 +6752,25 @@ async fn anthropic_and_openai_sampling_tool_choice_none_citations_and_cloud_422(
 
 #[tokio::test]
 async fn conversation_helper_starts_or_resumes_in_one_call() {
+    conversation_helper_contract("sqlite::memory:").await
+}
+
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test]
+async fn surrealdb_conversations_start_and_resume_in_one_call() {
+    conversation_helper_contract("surreal+mem://test/conversations").await
+}
+
+async fn conversation_helper_contract(url: &str) {
+    let url = url.to_owned();
     use laravel::config::database::ConnectionConfig;
 
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_config(|config, _| {
+        .with_config(move |config, _| {
             config.set(Ai::default());
             config.database.default = "primary".into();
-            let mut conn = ConnectionConfig::new("sqlite::memory:");
+            let mut conn = ConnectionConfig::new(url);
             conn.max_connections = 1;
             config.database.connections.insert("primary".into(), conn);
         })

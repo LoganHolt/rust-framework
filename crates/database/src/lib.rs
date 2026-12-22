@@ -6,12 +6,29 @@
 
 extern crate self as laravel;
 
-pub mod crypt;
-#[cfg(feature = "database")]
-pub mod db;
-#[cfg(feature = "database")]
-pub mod model;
-pub mod pagination;
+// Without a driver, the connection and row enums have no variants. Report
+// the missing feature before Rust checks the matches on those types.
+cfg_select! {
+    any(
+        not(feature = "database"),
+        feature = "database-sqlite",
+        feature = "database-postgres",
+        feature = "database-surrealdb",
+        feature = "database-mysql"
+    ) => {
+        pub mod crypt;
+        #[cfg(feature = "database")]
+        pub mod db;
+        #[cfg(feature = "database")]
+        pub mod model;
+        pub mod pagination;
+    }
+    _ => {
+        compile_error!(
+            "enable a database driver feature: `database-sqlite`, `database-postgres`, `database-mysql` or `database-surrealdb`"
+        );
+    }
+}
 
 #[doc(hidden)]
 pub use laravel_core::*;

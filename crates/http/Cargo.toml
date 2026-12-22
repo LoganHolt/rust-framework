@@ -20,6 +20,7 @@ doc = false
 database = ["laravel_core/database", "laravel_cache/database"]
 database-mysql = ["database", "laravel_core/database-mysql", "laravel_cache/database-mysql"]
 database-postgres = ["database", "laravel_core/database-postgres", "laravel_cache/database-postgres"]
+database-surrealdb = ["database", "laravel_core/database-surrealdb", "laravel_cache/database-surrealdb"]
 database-sqlite = ["database", "laravel_core/database-sqlite", "laravel_cache/database-sqlite"]
 inertia = ["dep:inertia-laravel-rust", "laravel_core/inertia"]
 minijinja = ["dep:minijinja"]

@@ -136,7 +136,7 @@ impl Kind {
             Self::BelongsTo => &["foreign_key", "owner_key", FILTER],
             Self::HasOne => &["foreign_key", "local_key", LATEST, OLDEST, OF_MANY, FILTER],
             Self::HasMany => &["foreign_key", "local_key", FILTER],
-            Self::BelongsToMany => &["table", "foreign_join_key", "related_join_key", FILTER],
+            Self::BelongsToMany => &["table", "foreign_join_key", "related_join_key", "edge", FILTER],
             Self::MorphTo => &[],
             Self::HasManyThrough => &[FILTER],
             Self::MorphOne => &["local_key", LATEST, OLDEST, OF_MANY, FILTER],
@@ -889,7 +889,10 @@ impl Relation {
                         let path = self.morph_to.as_ref().expect("`options` requires the path");
                         quote_spanned!(path.span()=> ::laravel::model::JoinTable::morphed_by_many::<#join, #related, _>(#path, #foreign_join_key))
                     }
-                    _ => self.join_table(&foreign_join_key, &related_join_key, &parent, &related_name)?,
+                    _ => match self.option("edge") {
+                        Some(direction) => self.edge(direction, model, &parent, &related_name)?,
+                        None => self.join_table(&foreign_join_key, &related_join_key, &parent, &related_name)?,
+                    },
                 };
                 let model_trait = quote!(::laravel::model::Model);
                 let key_ident = &key.ident;
@@ -905,6 +908,38 @@ impl Relation {
                 }
             }
         })
+    }
+
+    /// The join table of a directed edge. Going out from the parent puts its key in `in`
+    /// and the related key in `out`.
+    fn edge(&self, direction: &LitStr, model: &Ident, parent: &str, related_name: &str) -> syn::Result<TokenStream> {
+        for key in ["foreign_join_key", "related_join_key"] {
+            if let Some(value) = self.option(key) {
+                return Err(syn::Error::new_spanned(
+                    value,
+                    format!("an edge uses `in` and `out` as its join keys, so remove `{key}`"),
+                ));
+            }
+        }
+        let related = &self.related;
+        let parent_table = quote!(<#model as ::laravel::model::Model>::META.table);
+        let related_table = quote!(<#related as ::laravel::model::Model>::META.table);
+        let input = LitStr::new("in", direction.span());
+        let output = LitStr::new("out", direction.span());
+        match direction.value().as_str() {
+            "out" => {
+                let table = self.join_table(&input, &output, parent, related_name)?;
+                Ok(quote!(#table.edge(#parent_table, #related_table)))
+            }
+            "in" => {
+                let table = self.join_table(&output, &input, parent, related_name)?;
+                Ok(quote!(#table.edge(#related_table, #parent_table)))
+            }
+            _ => Err(syn::Error::new_spanned(
+                direction,
+                "an edge direction must be `out` or `in`",
+            )),
+        }
     }
 
     /// The join table of a `#[belongs_to_many]` relation: its join row's table, or the `table`

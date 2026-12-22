@@ -6,6 +6,14 @@ When upgrading across multiple versions, apply each version section between your
 
 ---
 
+## Unreleased
+
+### Matching on database drivers
+
+`laravel::db::Driver` has a new `SurrealDb` variant. It is present in every build, like the SQL variants, so add a `Driver::SurrealDb` arm to exhaustive matches. If a helper only needs to know whether it is using SurrealDB, call `driver.is_surrealdb()`. A connection can only select SurrealDB when `database-surrealdb` or one of the embedded features is enabled.
+
+The [SurrealDB driver](database.md#surrealdb) uses SurrealQL. Review any raw queries and migrations before changing the connection URL.
+
 <a name="v0-5-0"></a>
 ## v0.5.0
 

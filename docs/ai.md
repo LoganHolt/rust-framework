@@ -127,6 +127,8 @@ AI support is an optional Cargo feature so applications that do not use it pay z
 laravel-rust = { version = "1", features = ["ai"] }
 ```
 
+If you are following the [SurrealDB guide](database.md#surrealdb), add `ai` to the existing feature list. Keep the same dependency source and database features.
+
 Laravel reads provider settings from your `.env` file. Set `AI_PROVIDER` to choose the default text provider (`laravel-cloud`, `anthropic`, `openai`, `gemini`, `xai`, `ollama`, or a custom name you register in configuration). You may also choose separate default providers for embeddings (`AI_EMBEDDINGS_PROVIDER`), classification (`AI_CLASSIFICATION_PROVIDER`), image generation (`AI_IMAGES_PROVIDER`), audio generation (`AI_AUDIO_PROVIDER`), and transcription (`AI_TRANSCRIPTION_PROVIDER`):
 
 ```ini
@@ -958,6 +960,55 @@ For one-off prompts, `.conversation(input.conversation_id, &user)` does the same
 Laravel verifies that the stored conversation's `(participant_type, participant_id)` matches the caller before loading any messages. If another user tries to resume someone else's conversation ID, Laravel aborts with `404 Not Found`.
 
 Laravel saves each message as soon as its step finishes rather than waiting until the entire turn completes. If a multi-step run fails partway through or the client disconnects, the user's prompt and any completed tool calls remain in the database.
+
+On [SurrealDB](database.md#surrealdb), the same migration stores conversations and messages on your Laravel connection. To recall earlier turns, pass the same participant and conversation ID on the next request. Retrieving passages from a [document search](search.md#surrealdb-hybrid-search) is a separate step. Keep calls to the model and embedding provider outside database transactions that may retry.
+
+You can test that a reader can resume a conversation and that another reader cannot. No API key is needed. With the `ai` feature enabled and the migration above in place, add the following test to `tests/conversations.rs`. The [fake](#testing-agents) handles the provider calls. Laravel still writes the conversation to the [test database](testing.md#refreshing-the-database).
+
+```rust
+use laravel::ai::{self, AnonymousAgent};
+use laravel::testing::prelude::*;
+
+use app::models::User;
+
+#[laravel::test]
+async fn a_reader_can_continue_a_conversation(app: Application) -> laravel::Result<()> {
+    let reader = User::factory().create().await?;
+    let fake = ai::fake()
+        .reply::<AnonymousAgent>("Try The Night Sky.")
+        .reply::<AnonymousAgent>("It covers the constellations.")
+        .prevent_stray_prompts();
+
+    let first = ai::prompt("Suggest a book about stars.")
+        .conversation(None::<ai::ConversationId>, &reader)
+        .await?;
+    let id = first.conversation_id.expect("conversation created");
+
+    let next = ai::prompt("What does it cover?")
+        .conversation(Some(&id), &reader)
+        .await?;
+
+    assert_eq!(next.conversation_id.as_ref(), Some(&id));
+    assert!(
+        next.messages
+            .iter()
+            .any(|message| message.text() == "Try The Night Sky.")
+    );
+
+    let other = User::factory().create().await?;
+    let error = ai::prompt("What did you recommend?")
+        .conversation(Some(&id), &other)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.status().as_u16(), 404);
+    app.assert_database_count("agent_conversations", 1).await;
+    app.assert_database_count("agent_conversation_messages", 4).await;
+    fake.assert_prompted_times::<AnonymousAgent>(2);
+
+    Ok(())
+}
+```
 
 <a name="limiting-loaded-messages"></a>
 #### Limiting loaded messages
@@ -2171,7 +2222,7 @@ let transcript = ai::transcribe(&input.recording)
 <a name="embeddings"></a>
 ## Embeddings
 
-Vector embeddings turn text, images, audio, and documents into dense numeric arrays that capture semantic meaning, powering semantic search, recommendations, and retrieval-augmented generation (RAG). You can generate embeddings for a single input or thousands of chunks, cache them automatically, store them in PostgreSQL or MariaDB vector columns, and search them directly from your models or agents.
+Vector embeddings turn text, images, audio, and documents into dense numeric arrays that capture semantic meaning, powering semantic search, recommendations, and retrieval-augmented generation (RAG). You can generate embeddings for a single input or thousands of chunks, cache them automatically, store them in PostgreSQL, MariaDB, or SurrealDB vector columns, and search them directly from your models or agents.
 
 <a name="generating-embeddings"></a>
 ### Generating embeddings
@@ -2371,7 +2422,7 @@ Local and stored files are read when the request runs, and their contents are ha
 <a name="querying-embeddings"></a>
 ### Querying embeddings
 
-You may store embeddings in a [vector column](schema.md#vector-columns) on PostgreSQL or MariaDB 11.7 and later. If you're using PostgreSQL, install `pgvector` on your server. Then, enable the extension in your [migration](migrations.md) before creating the table. MariaDB supports vectors without an extension.
+You may store embeddings in a [vector column](schema.md#vector-columns) on PostgreSQL, MariaDB 11.7 and later, or SurrealDB. If you're using PostgreSQL, install `pgvector` on your server. Then, enable the extension in your [migration](migrations.md) before creating the table. MariaDB supports vectors without an extension. SurrealDB also needs no extension. Chaining `.index()` creates an HNSW index using cosine distance. To combine indexed neighbors with text matches, see [hybrid search on SurrealDB](search.md#surrealdb-hybrid-search).
 
 The column's dimensions must match the vectors your model returns. For example, OpenAI's `text-embedding-3-small` returns 1,536 dimensions by default:
 

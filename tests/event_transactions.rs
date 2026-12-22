@@ -414,6 +414,7 @@ fn contract_application(connection: ConnectionConfig) -> Application {
 async fn conflict() -> laravel::Result<()> {
     let connection = db::default_connection()?;
     match connection.driver() {
+        Driver::SurrealDb => unreachable!("this test injects a SQL-specific conflict"),
         Driver::Postgres => {
             connection
                 .query("DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '40001'; END $$")

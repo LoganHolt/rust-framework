@@ -602,6 +602,8 @@ on_each_database! {
     a_search_applies_the_model_querys_filters_and_orders => "laravel_search_filters",
     a_search_rejects_what_only_sql_can_run => "laravel_search_rules",
     search_pages_keep_the_query_string => "laravel_search_pages",
+
+    @sql_only
     a_mixed_search_uses_the_postgres_full_text_index => "laravel_search_index",
 }
 

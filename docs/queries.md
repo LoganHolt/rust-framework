@@ -33,7 +33,7 @@
 
 Most database interactions come down to reading and writing rows: listing recent posts, counting orders, or archiving inactive records. The query builder lets you build these queries fluently in Rust and decode typed rows back.
 
-Laravel generates the SQL for your active database driver, binds all values as parameters, and runs the query across PostgreSQL, MySQL, MariaDB, and SQLite using the same connections, read replicas, and transactions as [raw queries](database.md#raw-queries). Because [models](models.md) build on the query builder, the reads, updates, and deletes on this page apply to model queries as well.
+Laravel generates SQL or [SurrealQL](database.md#surrealql) for your active database driver, binds all values as parameters, and runs the query on PostgreSQL, MySQL, MariaDB, SQLite, or SurrealDB using the same connections, read replicas, and transactions as [raw queries](database.md#raw-queries). Because [models](models.md) build on the query builder, the reads, updates, and deletes on this page apply to model queries as well.
 
 You may use `db::table` to begin a query for a table. It returns a fluent query builder, allowing you to chain constraints onto the query before retrieving the results with `get`. For example, this handler lists the ten most recent active users:
 
@@ -162,6 +162,8 @@ A `sum` of integers decodes into `i64` or `Decimal`, and a sum of decimals into 
 
 <a name="chunking-and-streaming"></a>
 ### Chunking and streaming
+
+On [SurrealDB](database.md#surrealql), the 4.1.2 SDK buffers a remote query before yielding rows. Paging by key limits the size of each result over WebSocket and HTTP.
 
 When you need to work through thousands of rows, you don't want them all in memory at once. `chunk_by_id` returns a stream of pages of rows ordered by a unique, non-null key, such as an integer, UUID, ULID, or string. Each page starts after the last key of the previous one, so the loop may update or delete the rows it reads:
 
@@ -432,6 +434,8 @@ db::table("users").filter(col("options->notifications->mentions").eq(true));
 
 Compare with the type the document holds: a number for a JSON number, and a string for a JSON string. On SQLite, `col("options->size").eq("3")` doesn't match `{"size": 3}`.
 
+On SurrealDB, `col("details->pages")` reads the numeric `pages` field in the [book document](database.md#surrealdb-documents). To find books with at least 200 pages, use `db::table("books").filter(col("details->pages").ge(200))`. In raw SurrealQL, use `details.pages` for the same field. The `->` operator in SurrealQL follows a [graph edge](database.md#surrealdb-relations).
+
 You may also query JSON arrays and object keys using `json_contains`, `json_has_key`, and `json_length`. Like other conditions, `json_contains` and `json_has_key` may be negated with `!`:
 
 ```rust
@@ -443,7 +447,7 @@ db::table("users").filter(col("options->languages").json_length().gt(1));
 
 On PostgreSQL, MySQL, and MariaDB, `json_contains` can also match partial JSON objects, like `col("options").json_contains(json!({ "theme": "dark" }))`. SQLite supports only single values and arrays of values, so passing a JSON object returns an error.
 
-A selected JSON path decodes into a `String` when it holds text. PostgreSQL, MySQL, and MariaDB return extracted JSON numbers and booleans as text, whereas SQLite returns them as numbers (`1` or `0` for booleans), so compare non-text JSON values in a condition rather than selecting them directly. A JSON `null` reads as `NULL` on every database, so it decodes into `None` and matches `is_null`, not the text `"null"`. On MySQL and MariaDB, these reads don't use a functional index on `json_unquote(json_extract(..))`, so to index a JSON path, add an indexed generated column and filter on that column.
+A selected JSON path decodes into a `String` when it holds text. PostgreSQL, MySQL, and MariaDB return extracted JSON numbers and booleans as text, whereas SQLite returns them as numbers (`1` or `0` for booleans), so compare non-text JSON values in a condition rather than selecting them directly. On the SQL drivers, a JSON `null` reads as `NULL`, so it decodes into `None` and matches `is_null`, not the text `"null"`. On SurrealDB, numbers and booleans retain their types, and `is_null` matches both `NONE` and `NULL`. On MySQL and MariaDB, these reads don't use a functional index on `json_unquote(json_extract(..))`, so to index a JSON path, add an indexed generated column and filter on that column.
 
 <a name="dates"></a>
 ### Dates
@@ -483,7 +487,7 @@ db::table("orders").filter(col("created_at").ge(&start) & col("created_at").lt(&
 <a name="full-text-search"></a>
 ### Full-text search
 
-A `like` condition gets slow on large text columns and can't rank its matches. For a search box over articles or posts, use a full-text search instead. `db::search(columns, terms)` is a condition that matches rows whose columns contain the search terms as words, not as an exact substring. It runs on PostgreSQL, MySQL, and MariaDB. Filtering by a search does not sort the results, so pass the same search to `order_by` if you want the most relevant matches first:
+A `like` condition gets slow on large text columns and can't rank its matches. For a search box over articles or posts, use a full-text search instead. `db::search(columns, terms)` is a condition that matches rows whose columns contain the search terms as words, not as an exact substring. It runs on PostgreSQL, MySQL, MariaDB, and SurrealDB. Filtering by a search does not sort the results, so pass the same search to `order_by` if you want the most relevant matches first:
 
 ```rust
 let search = db::search(["title", "body"], "query builder");
@@ -491,7 +495,9 @@ let search = db::search(["title", "body"], "query builder");
 let articles = db::table("articles").filter(search.clone()).order_by(search).limit(10);
 ```
 
-The columns need a full-text index on exactly the searched columns. Create it in a migration with [`table.full_text`](schema.md#creating-indexes), for example `table.full_text(["title", "body"])`.
+On PostgreSQL, MySQL, and MariaDB, the columns need a full-text index on exactly the searched columns. Create it in a migration with [`table.full_text`](schema.md#creating-indexes), for example `table.full_text(["title", "body"])`.
+
+On SurrealDB, create one index per column with `table.full_text("title")` and `table.full_text("body")`. A row matches if either column matches. Laravel adds the two relevance scores. Choose the language when you define each index. Setting it on the query returns an error. To combine the matches with vector similarity, see [hybrid search](search.md#surrealdb-hybrid-search).
 
 You can customize how the database parses search terms by chaining a variety of methods on `db::search`:
 
@@ -514,7 +520,7 @@ let articles = db::table("articles")
 | `language(name)` | PostgreSQL | Set the text search configuration (`english` by default) |
 | `boolean()` | MySQL, MariaDB | Boolean mode: `+` before a required word, `-` before an excluded one, and `*` after a prefix |
 | `expanded()` | MySQL, MariaDB | Expand the search with words from the best matches |
-| `relevance()` | PostgreSQL, MySQL, MariaDB | Return the relevance score as an expression you may select |
+| `relevance()` | PostgreSQL, MySQL, MariaDB, SurrealDB | Return the relevance score as an expression you may select |
 
 A query that uses another database's method fails when it runs. PostgreSQL stems words, so "running" finds "run". MySQL doesn't, so search for `run*` with `boolean()` to match word beginnings.
 
@@ -524,7 +530,7 @@ A query that uses another database's method fails when it runs. PostgreSQL stems
 <a name="vector-similarity"></a>
 ### Vector similarity
 
-Vector search finds rows by meaning rather than exact word matches. Store a vector embedding for each row and query for the rows closest to a target embedding. Vector queries run on PostgreSQL with the [pgvector](https://github.com/pgvector/pgvector) extension and on MariaDB 11.7 or later.
+Vector search finds rows by meaning rather than exact word matches. Store a vector embedding for each row and query for the rows closest to a target embedding. Vector queries run on PostgreSQL with the [pgvector](https://github.com/pgvector/pgvector) extension, MariaDB 11.7 or later, and SurrealDB.
 
 With the [AI SDK](ai.md#querying-embeddings) (`ai` feature) enabled, you can pass a plain string directly to `db::vector` when inserting rows, and Laravel generates the embedding automatically before running the query:
 
@@ -567,7 +573,7 @@ let documents: Vec<Document> = db::table("documents")
     .await?;
 ```
 
-The embedding you search with must have as many dimensions as the column. For more control, `col("embedding").cosine_distance(...)` accepts either a string or a vector and returns an expression you may select, filter, and order by. To learn more about generating, caching, and querying embeddings, check out the [AI SDK guide](ai.md#querying-embeddings).
+The embedding you search with must have as many dimensions as the column. When you order by cosine distance, rows without an embedding sort last in either direction. For more control, `col("embedding").cosine_distance(...)` accepts either a string or a vector and returns an expression you may select, filter, and order by. To learn more about generating, caching, and querying embeddings, check out the [AI SDK guide](ai.md#querying-embeddings).
 
 <a name="ordering-grouping-limit-and-offset"></a>
 ## Ordering, grouping, limit, and offset
@@ -806,7 +812,7 @@ let rows: Vec<_> = emails
 db::table("subscribers").insert(rows).await?;
 ```
 
-Because each value is sent as a bound parameter, very large batch inserts can hit your database's parameter limit (65,535 on PostgreSQL and MySQL, and 32,766 on SQLite). For large imports, iterate in chunks (`emails.chunks(1_000)`, for example) and run a separate `insert` for each chunk.
+Because each value is sent as a bound parameter, very large batch inserts can hit your database's parameter limit (65,535 on PostgreSQL and MySQL, and 32,766 on SQLite). For large imports, iterate in chunks (`emails.chunks(1_000)`, for example) and run a separate `insert` for each chunk. On SurrealDB, the builder uses the field names from `values!` for each object. Allow for the additional writes made by indexes and events when choosing a batch size.
 
 If the table has an auto-incrementing ID, use `insert_get_id` to insert a row and immediately retrieve its generated key, passing the key column name as the second argument (on MySQL, this must be the table's auto-increment column):
 
@@ -838,6 +844,8 @@ db::table("archived_users").insert_using(["user_id", "email"], inactive).await?;
 
 <a name="upserts"></a>
 ### Upserts
+
+On SurrealDB, create the unique index before calling `upsert`. The driver checks the specified key against the existing record before applying `ON DUPLICATE KEY UPDATE`. A collision on a different unique key fails the write.
 
 The `upsert` method inserts rows that do not yet exist and updates matching rows that already do. The first argument provides the rows to insert, the second lists the unique columns that identify existing records, and the third lists the columns to update when a matching row is found:
 
@@ -922,8 +930,27 @@ db::table("sessions").truncate().await?;
 
 On PostgreSQL, `truncate` also truncates tables with foreign keys that reference the target table. On SQLite, Laravel deletes the rows and resets the counter in one transaction, so any guards registered with `before_starting_transaction` apply.
 
+For maintenance that can resume after an interruption, use `delete_in_batches`. For example, you may want to delete up to 1,000 expired drafts in pages of 50, giving the entire task 30 seconds.
+
+```rust
+use std::time::Duration;
+use laravel::db::{self, col};
+
+let deleted = db::table("drafts")
+    .filter(col("expired").eq(true))
+    .limit(1000)
+    .delete_in_batches(50, Duration::from_secs(30))
+    .await?;
+```
+
+The table must have a primary key named `id`. Laravel reads each page of IDs in ascending order on the writer, then checks the filter again when deleting those rows. A draft renewed in the meantime survives. The limit counts the IDs read. The result counts the rows deleted.
+
+Outside a transaction each page commits separately. A timeout can leave the last page's outcome unknown. Run the same filtered query again to pick up the remaining rows. Choose smaller pages if events or cascading deletes perform additional writes. Use `delete` when the entire operation must succeed or fail together.
+
 <a name="connections-and-transactions"></a>
 ## Connections and transactions
+
+On [SurrealDB](database.md#surrealdb), the builder supports inner joins and the subqueries used by model relationships. Outer and cross joins, unions, and `insert_using` require a different query. For graph traversal or a native record range, use a bound [SurrealQL statement](database.md#surrealql) on the same connection.
 
 Queries run against your default database connection unless you select another configured connection with `connection`:
 
@@ -957,6 +984,8 @@ When a connection is configured with [read and write replicas](database.md#read-
 
 <a name="pessimistic-locking"></a>
 ### Pessimistic locking
+
+For [SurrealDB](database.md#surrealql), use `lock_for_update` inside a WebSocket or embedded transaction. SurrealDB doesn't support `shared_lock`, `skip_locked` or `nowait`. For a counter, you can often [increment the field in a single update](database.md#surrealql) without reading it first.
 
 When two concurrent requests read and update the same row, such as an account balance, one write can silently overwrite the other. Inside a transaction, you can prevent race conditions with `lock_for_update` (which blocks other transactions from modifying or locking the selected rows until your transaction ends) or `shared_lock` (which allows other reads while preventing modifications):
 

@@ -2,6 +2,9 @@
 
 mod support;
 
+#[cfg(feature = "database")]
+laravel::db::migrations!(fn framework = "tests/fixtures/migrations/framework");
+
 mod event_fakes;
 #[cfg(feature = "database-sqlite")]
 mod event_transactions;

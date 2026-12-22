@@ -147,6 +147,13 @@ Laravel determines how new primary keys are generated from the key field's type.
 | `Uuid` | `create` generates a time-ordered version 7 UUID |
 | `Ulid` | `create` generates a ULID |
 | `String` | Must be provided explicitly when creating the model |
+| `db::RecordId` | Provide a table and an integer, string, or UUID key on [SurrealDB](database.md#surrealdb) |
+
+For a [SurrealDB model](database.md#surrealdb-books) with an ordinary `id` field, Laravel uses the model's table to build the full record ID. For example, `Book::find(42)` looks up `books:42`. Numeric keys must fit in an `i64`. A native UUID and its text representation are distinct keys. ULIDs use string keys.
+
+On SurrealDB, `first_or_create`, `update_or_create` and grouped creates join the current transaction. If a grouped write fails, the whole transaction must roll back because SurrealDB has no savepoints. Let the error leave the closure. If two writers race to create a record outside a transaction, Laravel checks the writer for the winning record after a unique violation.
+
+Use `db::RecordId::new("books", 42_i64)` to keep the table with a key when passing a record link between queries. Laravel checks the table on explicit primary keys. It doesn't infer a link target from a column's `_id` suffix. For a relation that stores a scalar foreign key, pass the scalar as usual.
 
 <a name="defining-fields"></a>
 ### Defining fields
@@ -194,7 +201,7 @@ Laravel supports the following field types out of the box (any of them may be wr
 | `IpAddr`, `Ipv4Addr`, `Ipv6Addr` | `std::net` | IP addresses |
 | `Json<T>`, `serde_json::Value`, `#[derive(db::Json)]` | `laravel::db` | [JSON columns](#json-columns) |
 | `#[derive(Enum)]` | Prelude | [Enum columns](#enum-columns) |
-| `Vector` | `laravel::db::Vector` | Vector embeddings (`pgvector` / MariaDB) |
+| `Vector` | `laravel::db::Vector` | Vector embeddings (`pgvector` / MariaDB / SurrealDB) |
 | `Encrypted<T>` | `laravel::crypt::Encrypted` | [Encrypted columns](encryption.md#encrypting-model-columns) |
 | `PasswordHash` | `laravel::hash::PasswordHash` | Hashed passwords |
 | `RememberToken` | `laravel::auth::RememberToken` | Authentication remember tokens |
@@ -904,7 +911,7 @@ pub async fn store(Authenticated(user): Authenticated<User>) -> laravel::Result<
 }
 ```
 
-Each field sets the column of the same name, and any omitted columns receive `NULL` or their database default. Shorthand field syntax works as in standard Rust struct literals, and a [`#[belongs_to]` relationship](model-relationships.md#belongs-to) accepts the related model so `user: &user` populates `user_id`.
+Each field sets the column of the same name, and any omitted columns receive `NULL` or their database default on the SQL drivers. On SurrealDB, an optional field without a default is absent (`NONE`). Shorthand field syntax works as in standard Rust struct literals, and a [`#[belongs_to]` relationship](model-relationships.md#belongs-to) accepts the related model so `user: &user` populates `user_id`.
 
 Each field accepts a value of its column's type or a reference to clone from, along with common conversions: `&str` for `String`, `T` for `Option<T>`, `laravel::now()` for `Timestamp`, and a plain-text password or [`Password`](hashing.md#password-fields) for `PasswordHash`, which Laravel hashes with [`hash::make`](hashing.md) before storing. If a value does not match the column, the compiler error lists the accepted types.
 

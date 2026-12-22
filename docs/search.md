@@ -18,6 +18,7 @@
     - [Embedding your models](#embedding-your-models)
     - [Searching by meaning](#searching-by-meaning)
     - [Hybrid search](#hybrid-search)
+    - [Indexed hybrid search on SurrealDB](#surrealdb-hybrid-search)
     - [Letting the engine embed](#letting-the-engine-embed)
 - [Keeping the index in sync](#keeping-the-index-in-sync)
     - [Queueing syncs](#queueing-syncs)
@@ -78,6 +79,8 @@ Search is an optional Cargo feature. Enable `search` on `laravel-rust` in your a
 laravel-rust = { version = "1", features = ["database-postgres", "search"] }
 ```
 
+If you are following the [SurrealDB guide](database.md#surrealdb), add `search` to the existing feature list. Keep the same dependency source and database features.
+
 Laravel reads your search settings from environment variables. The defaults work for most applications:
 
 | Variable | Default | What it does |
@@ -89,7 +92,7 @@ Laravel reads your search settings from environment variables. The defaults work
 <a name="search-engines"></a>
 ### Search engines
 
-The `database` engine searches PostgreSQL, MySQL, MariaDB, and SQLite directly and needs no extra environment variables. When you want to disable indexing and searching (for example, on a staging server that shares production's database), set `SEARCH_ENGINE=discard`. The `discard` engine stores nothing, finds nothing, and never calls your [embedder](#embedding-your-models).
+The `database` engine searches PostgreSQL, MySQL, MariaDB, SQLite, and [SurrealDB](database.md#surrealdb) directly and needs no extra environment variables. When you want to disable indexing and searching (for example, on a staging server that shares production's database), set `SEARCH_ENGINE=discard`. The `discard` engine stores nothing, finds nothing, and never calls your [embedder](#embedding-your-models).
 
 To use a dedicated search service, set `SEARCH_ENGINE` along with that service's credentials in your `.env` file.
 
@@ -268,12 +271,14 @@ impl Searchable for User {}
 
 Dedicated engines treat `prefix` and `full_text` the same as `#[search]`, because they already handle tokenization, prefix matching, and full-text indexing automatically.
 
-A `full_text` field requires a full-text index on PostgreSQL, MySQL, and MariaDB. Create it in the table's migration with [`table.full_text`](schema.md#creating-indexes):
+A `full_text` field requires a full-text index on PostgreSQL, MySQL, MariaDB, and SurrealDB. Create it in the table's migration with [`table.full_text`](schema.md#creating-indexes):
 
 ```rust
 table.text("body");
 table.full_text(["body"]);
 ```
+
+On SurrealDB, call `table.full_text` once per field. Each index uses a lowercase analyzer, BM25 ranking, and highlights. A search across several fields matches any of them and adds their relevance scores. Use a native migration if you need a custom analyzer. For a query that needs highlighting or graph traversal, you can pass [SurrealQL](database.md#surrealql) to `db::query!` on the model's connection.
 
 <a name="meilisearch-and-typesense"></a>
 #### Meilisearch and Typesense
@@ -572,10 +577,12 @@ impl Searchable for Post {}
 How Laravel stores those vectors depends on your search engine:
 
 - **Meilisearch, Typesense, and Turbopuffer** store each model's embedding directly in the search index alongside its other fields, so your database table needs no `embedding` column. After adding `embedding(...)`, run `search:index` (on Meilisearch and Typesense) so the index includes the vector field, then run [`search:import`](#importing-and-flushing) to embed existing rows.
-- **`database`** stores each model's embedding in a vector column named `embedding` on the model's table (supported on PostgreSQL with pgvector and MariaDB 11.7+).
+- **`database`** stores each model's embedding in a vector column named `embedding` on the model's table (supported on PostgreSQL with pgvector, MariaDB 11.7+, and SurrealDB).
 
 <a name="storing-embeddings-in-your-database"></a>
 #### Storing embeddings in your database
+
+On SurrealDB, the database engine computes cosine distance for rows with an embedding. When both weights are equal, `hybrid` combines the text and vector matches in a single query using `search::rrf`. If you give one list more weight, Laravel combines the two lists using those weights. For approximate nearest neighbors, see [indexed hybrid search](#surrealdb-hybrid-search).
 
 If you're using the `database` engine, add a nullable `embedding` vector column with the same number of dimensions in a migration. Your model struct doesn't need a field for it:
 
@@ -687,6 +694,84 @@ let posts = Post::search(terms)
 `min_similarity` sets the minimum similarity for the semantic half of a hybrid search, so a post that matches neither the reader's words nor their meaning never appears.
 
 Each engine merges the two rankings its own way, so the same search may order posts differently on each.
+
+<a name="surrealdb-hybrid-search"></a>
+### Indexed hybrid search on SurrealDB
+
+For a large collection of documents, you can ask SurrealDB to combine two short lists of candidates in one request. The following query runs directly on your [SurrealDB connection](database.md#surrealdb), so it works even if you use a different search engine for your models. In a new migration, create a [full-text index](queries.md#full-text-search) on `title` and a [vector index](schema.md#vector-columns) on `embedding`.
+
+```rust
+tx.schema()
+    .create("documents", |table| {
+        table.id();
+        table.string("title").full_text();
+        table.boolean("published").default(false);
+        table.vector("embedding", 3).index();
+    })
+    .await?;
+```
+
+We're using three dimensions so you can try the query with a few [sample vectors](queries.md#vector-similarity). For real documents, use the same [embedding model](ai.md#querying-embeddings) for the documents and the search terms. Its output size must match the column's dimensions.
+
+```rust
+use laravel::db::{self, RecordId, Vector};
+
+#[derive(db::FromRow)]
+pub struct Hit {
+    pub id: RecordId,
+    pub rrf_score: f64,
+}
+
+pub async fn find_documents(terms: &str, embedding: Vector) -> laravel::Result<Vec<Hit>> {
+    db::query!(
+        "LET $text = SELECT id, search::score(0) AS score FROM documents
+            WHERE published AND title @0@ {terms}
+            ORDER BY score DESC, id LIMIT 20;
+         LET $nearest = SELECT id, vector::distance::knn() AS distance FROM documents
+            WHERE published AND embedding <|20,100|> {embedding}
+            ORDER BY distance, id;
+         RETURN search::rrf([$text, $nearest], 10, 60)"
+    )
+    .select_as()
+    .await
+}
+```
+
+The vector query asks for 20 neighbors with a search breadth of 100. [Reciprocal rank fusion](https://surrealdb.com/docs/reference/query-language/functions/database-functions/search) uses the position of each document in both lists to return up to 10 hits. Apply visibility filters to both queries before ranking. Raw queries bypass model scopes, so include any constraints your model normally applies.
+
+To try the query, put `find_documents` and the following [database test](testing.md#refreshing-the-database) in `tests/search.rs`. Only `Night sky` matches both queries. `Stargazing` matches by vector alone. The draft would match both, so the test checks the ID of each result.
+
+```rust
+use laravel::db::values;
+use laravel::testing::prelude::*;
+
+#[laravel::test]
+async fn readers_only_find_published_documents(_app: Application) -> laravel::Result<()> {
+    let documents = db::table("documents");
+    let embedding = Vector::from(vec![1.0_f32, 0.0, 0.0]);
+
+    let sky = values! { title: "Night sky", published: true, embedding: embedding.clone() };
+    let stars = values! {
+        title: "Stargazing",
+        published: true,
+        embedding: Vector::from(vec![0.9_f32, 0.1, 0.0]),
+    };
+    let draft = values! { title: "Night sky draft", published: false, embedding: embedding.clone() };
+
+    let first = documents.insert_get_id(sky, "id").await?;
+    let second = documents.insert_get_id(stars, "id").await?;
+    documents.insert(draft).await?;
+
+    let hits = find_documents("night", embedding).await?;
+
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].id, RecordId::new("documents", first));
+    assert_eq!(hits[1].id, RecordId::new("documents", second));
+    assert!(hits[0].rrf_score > hits[1].rrf_score);
+
+    Ok(())
+}
+```
 
 <a name="letting-the-engine-embed"></a>
 ### Letting the engine embed

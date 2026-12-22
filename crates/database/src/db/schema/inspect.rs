@@ -1,6 +1,9 @@
 //! The methods that read which tables, views, columns, indexes, foreign keys, and types a database
 //! has.
 
+#[cfg(feature = "database-surrealdb")]
+mod surreal;
+
 use std::panic::Location;
 
 use futures_util::future::BoxFuture;
@@ -18,9 +21,11 @@ use crate::error::ErrorInternals as _;
 pub struct Table {
     /// The table's name.
     pub name: String,
-    /// The PostgreSQL schema, or the MySQL or MariaDB database, that holds the table. On SQLite,
-    /// it is `main`.
+    /// The PostgreSQL schema, or the MySQL, MariaDB or SurrealDB database,
+    /// that holds the table. On SQLite, it is `main`.
     pub schema: String,
+    /// Whether the table stores SurrealDB graph edges.
+    pub relation: bool,
 }
 
 /// A column that [`Schema::columns`] returns.
@@ -38,8 +43,11 @@ pub struct Column {
     pub default: Option<String>,
     /// Whether the database generates the column's values from a sequence.
     pub auto_increment: bool,
-    /// The column's comment, on PostgreSQL, MySQL, and MariaDB.
+    /// The column's comment, on PostgreSQL, MySQL, MariaDB, and SurrealDB.
     pub comment: Option<String>,
+    /// The field's SurrealDB `REFERENCE ON DELETE` action, such as `UNSET`.
+    /// A reference can point to a record that doesn't exist.
+    pub reference_on_delete: Option<String>,
 }
 
 /// An index or a primary key that [`Schema::indexes`] returns.
@@ -73,8 +81,8 @@ impl Index {
 pub struct View {
     /// The view's name.
     pub name: String,
-    /// The PostgreSQL schema, or the MySQL or MariaDB database, that holds the view. On SQLite, it
-    /// is `main`.
+    /// The PostgreSQL schema, or the MySQL, MariaDB or SurrealDB database,
+    /// that holds the view. On SQLite, it is `main`.
     pub schema: String,
     /// The query that the view runs, as the database reports it. SQLite reports the whole
     /// `create view` statement.
@@ -102,7 +110,7 @@ pub struct ForeignKey {
     pub on_delete: ReferentialAction,
 }
 
-/// A user-defined PostgreSQL type that [`Schema::types`] returns.
+/// A user-defined PostgreSQL or SurrealDB type that [`Schema::types`] returns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct UserType {
@@ -147,6 +155,14 @@ impl<'a> Schema<'a> {
         Box::pin(async move {
             let driver = on.driver();
             let query = match driver {
+                #[cfg(feature = "database-surrealdb")]
+                Driver::SurrealDb => {
+                    return surreal::has_table(&mut on, &table, location)
+                        .await
+                        .map_err(|error| error.at(location));
+                }
+                #[cfg(not(feature = "database-surrealdb"))]
+                Driver::SurrealDb => crate::db::surrealdb_is_disabled(),
                 Driver::Postgres => on
                     .query("select count(*) from pg_class where oid = to_regclass($1) and relkind in ('r', 'p')".into())
                     .bind(table.quoted(driver)),
@@ -280,6 +296,7 @@ impl<'a> Schema<'a> {
     }
 
     /// Return a table's foreign keys. SQLite doesn't report their names.
+    /// SurrealDB has no foreign keys. Inspect its references with `columns`.
     ///
     /// ```no_run
     /// # async fn example(db: &laravel::db::Connection) -> laravel::Result<()> {
@@ -305,6 +322,7 @@ impl<'a> Schema<'a> {
         Box::pin(async move {
             let driver = on.driver();
             let query = match driver {
+                Driver::SurrealDb => return Ok(Vec::new()),
                 Driver::Postgres => on
                     .query(
                         "select c.conname as name, string_agg(la.attname, ',' order by k.ord) as columns, \
@@ -360,17 +378,24 @@ impl<'a> Schema<'a> {
 
     /// Return the user-defined types of the PostgreSQL schemas on the search path, such as enums
     /// and domains. The list leaves out the array type that PostgreSQL creates for each type.
+    /// On SurrealDB, return the types defined in the current database.
     ///
     /// # Errors
-    /// Returns an error when the query fails. Also returns an error on databases other than
-    /// PostgreSQL, which have no user-defined types.
+    /// Returns an error when the query fails. Also returns an error on MySQL, MariaDB, and
+    /// SQLite, which don't support user-defined types.
     #[track_caller]
     pub fn types(self) -> BoxFuture<'a, Result<Vec<UserType>>> {
         let location = Location::caller();
         let mut on = self.on;
         Box::pin(async move {
+            #[cfg(feature = "database-surrealdb")]
+            if on.driver().is_surrealdb() {
+                return surreal::types(&mut on, location)
+                    .await
+                    .map_err(|error| error.at(location));
+            }
             if on.driver() != Driver::Postgres {
-                return Err(crate::error::fail("only PostgreSQL has user-defined types").at(location));
+                return Err(crate::error::fail("this driver does not support user-defined types").at(location));
             }
             let rows = on
                 .query(
@@ -434,6 +459,14 @@ impl<'a> Schema<'a> {
         let mut on = self.on;
         Box::pin(async move {
             let sql = match on.driver() {
+                #[cfg(feature = "database-surrealdb")]
+                Driver::SurrealDb => {
+                    return surreal::tables(&mut on, location)
+                        .await
+                        .map_err(|error| error.at(location));
+                }
+                #[cfg(not(feature = "database-surrealdb"))]
+                Driver::SurrealDb => crate::db::surrealdb_is_disabled(),
                 Driver::Postgres => {
                     "select c.relname as name, n.nspname as schema from pg_class c \
                      join pg_namespace n on n.oid = c.relnamespace \
@@ -455,6 +488,7 @@ impl<'a> Schema<'a> {
             rows.iter()
                 .map(|row| {
                     Ok(Table {
+                        relation: false,
                         name: row.try_get("name")?,
                         schema: row.try_get("schema")?,
                     })
@@ -487,6 +521,14 @@ impl<'a> Schema<'a> {
         Box::pin(async move {
             let driver = on.driver();
             let query = match driver {
+                #[cfg(feature = "database-surrealdb")]
+                Driver::SurrealDb => {
+                    return surreal::columns(&mut on, &table, location)
+                        .await
+                        .map_err(|error| error.at(location));
+                }
+                #[cfg(not(feature = "database-surrealdb"))]
+                Driver::SurrealDb => crate::db::surrealdb_is_disabled(),
                 Driver::Postgres => on
                     .query(
                         "select a.attname as name, format_type(a.atttypid, a.atttypmod) as type_name, \
@@ -568,6 +610,14 @@ async fn indexes(
     location: &'static Location<'static>,
 ) -> Result<Vec<Index>> {
     let query = match driver {
+        #[cfg(feature = "database-surrealdb")]
+        Driver::SurrealDb => {
+            return surreal::indexes(on, table, location)
+                .await
+                .map_err(|error| error.at(location));
+        }
+        #[cfg(not(feature = "database-surrealdb"))]
+        Driver::SurrealDb => crate::db::surrealdb_is_disabled(),
         Driver::Postgres => on
             .query(
                 "select ic.relname as name, (select string_agg(a.attname, ',' order by k.position) \
@@ -637,6 +687,7 @@ fn column(driver: Driver, row: &Row) -> Result<Column> {
     }
 
     Ok(Column {
+        reference_on_delete: None,
         name: row.try_get("name")?,
         type_name: row.try_get("type_name")?,
         nullable: row.try_get::<i64>("nullable")? != 0,
@@ -650,6 +701,14 @@ fn column(driver: Driver, row: &Row) -> Result<Column> {
 /// database, or the SQLite `main` database.
 async fn views(on: &mut On<'_>, schema: Option<&str>, location: &'static Location<'static>) -> Result<Vec<View>> {
     let query = match on.driver() {
+        #[cfg(feature = "database-surrealdb")]
+        Driver::SurrealDb => {
+            return surreal::views(on, schema, location)
+                .await
+                .map_err(|error| error.at(location));
+        }
+        #[cfg(not(feature = "database-surrealdb"))]
+        Driver::SurrealDb => crate::db::surrealdb_is_disabled(),
         Driver::Postgres => on
             .query(
                 "select viewname as name, schemaname as schema, definition from pg_views \

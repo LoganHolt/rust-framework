@@ -47,6 +47,22 @@ fn create_lock_table(connection: &Connection, table: &str) -> String {
 
 async fn recreate_tables(connection: &Connection, tables: &[&str]) -> laravel::Result<()> {
     for table in tables {
+        if connection.driver().is_surrealdb() {
+            connection.schema().drop_if_exists(*table).await?;
+            connection
+                .schema()
+                .create(*table, |columns| {
+                    columns.string("key").primary();
+                    if table.ends_with("_locks") {
+                        columns.string("owner");
+                    } else {
+                        columns.medium_text("value");
+                    }
+                    columns.timestamp("expiration").index();
+                })
+                .await?;
+            continue;
+        }
         let create = if table.ends_with("_locks") {
             create_lock_table(connection, table)
         } else {
@@ -124,6 +140,14 @@ async fn count_rows(app: &Application, table: &str) -> laravel::Result<i64> {
 async fn count_expired(app: &Application, table: &str) -> laravel::Result<i64> {
     let now = app.scope(async || laravel::now().timestamp()).await;
     let connection = db_connection(app).await?;
+    if connection.driver().is_surrealdb() {
+        return Ok(connection
+            .table(table)
+            .filter(db::col("expiration").le(now))
+            .count()
+            .await?
+            .try_into()?);
+    }
     let placeholder = if connection.driver() == Driver::Postgres {
         "$1"
     } else {
@@ -186,6 +210,103 @@ async fn prune_contract(app: &Application, cache: &Repository) -> laravel::Resul
     assert_eq!(count_expired(app, "laravel_cache_locks").await?, 0);
     assert_eq!(cache.get::<bool>("kept").await?, Some(true));
     Ok(())
+}
+
+#[cfg(feature = "database-surrealdb")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires LARAVEL_TEST_SURREALDB_URL pointing to a disposable root instance"]
+async fn surrealdb_server_stores_values_and_updates_counters_atomically() -> laravel::Result<()> {
+    let app = crate::support::surreal_fixture(application(
+        crate::support::surreal_database("cache")?,
+        DatabaseStore::new().without_pruning(),
+    ))
+    .await?;
+    app.scope(async || store_contract(&app).await).await?;
+    app.scope(crate::cache::concurrency_contract).await?;
+    app.scope(transaction_increment_contract).await
+}
+
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test]
+async fn surrealdb_stores_values_and_prunes_with_one_lease() -> laravel::Result<()> {
+    let mut connection = ConnectionConfig::new("surreal+mem://test/cache");
+    connection.max_connections = 1;
+    let app = application(connection, DatabaseStore::new().without_pruning()).await?;
+    app.scope(async || store_contract(&app).await).await
+}
+
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn surrealdb_counters_and_claims_are_atomic() -> laravel::Result<()> {
+    let app = application(
+        ConnectionConfig::new("surreal+mem://test/cache"),
+        DatabaseStore::new().without_pruning(),
+    )
+    .await?;
+    app.scope(crate::cache::concurrency_contract).await
+}
+
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test]
+async fn surrealdb_locks_on_another_connection_outlive_the_transaction_and_expire() -> laravel::Result<()> {
+    let app = application(
+        ConnectionConfig::new("surreal+mem://test/cache").max_connections(1),
+        DatabaseStore::new().lock_connection("locks").without_pruning(),
+    )
+    .await?;
+    let manager = app.resolve::<DatabaseManager>().await;
+    manager.add_connection(
+        "locks",
+        ConnectionConfig::new("surreal+mem://test/locks").max_connections(1),
+    );
+    recreate_tables(&manager.connection("locks")?, &["laravel_cache_locks"]).await?;
+    app.freeze_time();
+    app.scope(async || {
+        let cache = store(&app, "database").await?;
+        let first = cache.lock("index", MINUTE);
+        let next = cache.lock("index", HOUR);
+        let rolled_back: laravel::Result<()> = db::transaction(async |_| {
+            cache::put("counter", 1, HOUR).await?;
+            assert_eq!(cache::increment("counter", 1).await?, Some(2));
+            assert!(first.acquire().await?);
+            assert!(!next.acquire().await?);
+            Err(laravel::abort_with(409, "Roll back"))
+        })
+        .await;
+        assert_eq!(rolled_back.unwrap_err().status().as_u16(), 409);
+        assert!(first.is_owned().await?);
+        assert_eq!(cache::get::<i64>("counter").await?, None);
+        app.travel(Duration::from_secs(61));
+        assert!(next.acquire().await?);
+        assert!(!first.refresh().await?);
+        assert!(!first.release().await?);
+        assert!(next.is_owned().await?);
+        assert!(next.release().await?);
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test]
+async fn surrealdb_cache_lock_does_not_wait_for_its_own_transaction() -> laravel::Result<()> {
+    let app = application(
+        ConnectionConfig::new("surreal+mem://test/cache").max_connections(1),
+        DatabaseStore::new().without_pruning(),
+    )
+    .await?;
+    app.scope(async || {
+        let cache = store(&app, "database").await?;
+        db::transaction(async |_| {
+            let error = tokio::time::timeout(Duration::from_secs(1), cache.lock("key", MINUTE).acquire())
+                .await?
+                .unwrap_err();
+            assert!(error.to_string().contains("lock_connection"), "{error:?}");
+            Ok(())
+        })
+        .await
+    })
+    .await
 }
 
 #[tokio::test]
@@ -263,7 +384,12 @@ async fn transaction_lock_contract(app: &Application) -> laravel::Result<()> {
 ///
 /// MariaDB 11.6+ refuses a locking read of a row changed since the transaction's snapshot, so there
 /// the transaction retries, and its second attempt reads the changed row.
-#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+/// SurrealDB rejects the stale write at commit and retries the transaction.
+#[cfg(any(
+    feature = "database-postgres",
+    feature = "database-mysql",
+    feature = "database-surrealdb"
+))]
 async fn transaction_increment_contract() -> laravel::Result<()> {
     let connection = db::default_connection()?;
     let mariadb = matches!(connection.driver(), Driver::MySql | Driver::MariaDb)
@@ -274,7 +400,7 @@ async fn transaction_increment_contract() -> laravel::Result<()> {
             == Some(1);
     cache::put("hits", 1, MINUTE).await?;
     let attempts = std::sync::atomic::AtomicU32::new(0);
-    connection
+    let incremented = connection
         .transaction_with_attempts(2, async |_| {
             let first = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
             assert_eq!(cache::get::<i64>("hits").await?, Some(if first { 1 } else { 5 }));
@@ -288,11 +414,18 @@ async fn transaction_increment_contract() -> laravel::Result<()> {
             let incremented = tokio::time::timeout(std::time::Duration::from_secs(5), cache::increment("hits", 1))
                 .await
                 .expect("the increment must not retry a stale read forever")?;
-            assert_eq!(incremented, Some(6));
-            Ok(())
+            Ok(incremented)
         })
         .await?;
-    assert_eq!(attempts.into_inner(), if mariadb { 2 } else { 1 });
+    assert_eq!(incremented, Some(6));
+    assert_eq!(
+        attempts.into_inner(),
+        if mariadb || connection.driver().is_surrealdb() {
+            2
+        } else {
+            1
+        }
+    );
     assert_eq!(cache::get::<i64>("hits").await?, Some(6));
     Ok(())
 }

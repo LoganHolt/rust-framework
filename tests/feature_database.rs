@@ -11,9 +11,13 @@ use laravel::http::Json;
 use laravel::testing::{InteractsWithDatabase, MakesConsoleRequests, MakesHttpRequests};
 use serde_json::json;
 
-use crate::feature::{
-    ButtonColor, Customer, Member, configure, customer, new_api, purchase_button, resolutions, ticket,
-};
+#[cfg(any(
+    feature = "database-postgres",
+    feature = "database-mysql",
+    feature = "database-surrealdb"
+))]
+use crate::feature::ticket;
+use crate::feature::{ButtonColor, Customer, Member, configure, customer, new_api, purchase_button, resolutions};
 
 fn app() -> Application {
     app_on("sqlite::memory:")
@@ -49,7 +53,63 @@ async fn values_are_rows_of_json_keyed_by_name_and_scope() -> laravel::Result<()
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_keeps_values_in_the_table() -> laravel::Result<()> {
-    let app = app_on(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
+    concurrent_resolutions(app_on(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?)).await
+}
+
+#[cfg(feature = "database-surrealdb")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires LARAVEL_TEST_SURREALDB_URL pointing to a disposable root instance"]
+async fn surrealdb_server_keeps_the_first_concurrent_resolution() -> laravel::Result<()> {
+    let url = crate::support::surreal_url("features")?;
+    let app = configure()
+        .with_envs([("FEATURE_STORE", "database"), ("DATABASE_URL", url.as_str())])
+        .with_migrations(features())
+        .create();
+    crate::support::surreal_fixture(app.scope(db::migrate)).await?;
+    concurrent_resolutions(app).await
+}
+
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn surrealdb_keeps_the_first_concurrent_resolution() -> laravel::Result<()> {
+    concurrent_resolutions(app_on("surreal+mem://test/features")).await
+}
+
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn surrealdb_retries_when_the_winning_value_is_forgotten_before_the_locking_read() -> laravel::Result<()> {
+    let app = app_on("surreal+mem://test/forgotten");
+    app.scope(async || {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let inserts = Arc::clone(&attempts);
+        db::default_connection()?.before_executing(move |query| {
+            // Another request stores its answer first, then forgets it before we can read it...
+            let sql = if query.sql.starts_with("INSERT IGNORE") && inserts.fetch_add(1, Ordering::SeqCst) == 0 {
+                "CREATE features SET name = 'ticket', scope = 'members|7', value = '99',
+                 created_at = time::now(), updated_at = time::now()"
+            } else if query.sql.ends_with(" FOR UPDATE") {
+                "DELETE features WHERE scope = 'members|7'"
+            } else {
+                return Ok(());
+            };
+            let change = db::default_connection()?.outside_transaction().query(sql);
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(change.statement()))?;
+            Ok(())
+        });
+        let value = Member { id: 7 }.features().value(ticket).await?;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(value, Some(1));
+        assert_eq!(
+            db::table("features").value::<String>("value").await?.as_deref(),
+            Some("1")
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(any(feature = "database-postgres", feature = "database-surrealdb"))]
+async fn concurrent_resolutions(app: Application) -> laravel::Result<()> {
     rows_contract(&app).await?;
 
     let checks = (1..=4).map(|_| app.scope(async || Member { id: 5 }.features().value(ticket).await));

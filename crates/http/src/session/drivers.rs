@@ -108,7 +108,7 @@ impl DriversInternals for Drivers {
             Driver::Database => {
                 return Err(crate::Error::msg(
                     "the `database` session driver needs a database driver feature: `database-sqlite`, \
-                     `database-postgres` or `database-mysql`",
+                     `database-postgres`, `database-mysql` or `database-surrealdb`",
                 ));
             }
             #[cfg(feature = "redis")]

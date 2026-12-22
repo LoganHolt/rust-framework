@@ -1448,6 +1448,12 @@ mod database {
 
     async fn migrate_queue(connection: &Connection) -> laravel::Result<()> {
         migrate(connection).await?;
+        if connection.driver().is_surrealdb() {
+            mod queue_schema {
+                laravel::queue::tables!();
+            }
+            return connection.transaction(queue_schema::migrate).await;
+        }
         connection.query(create_table(connection.driver())).statement().await?;
         connection
             .query(create_failed_table(connection.driver()))
@@ -1686,6 +1692,71 @@ mod database {
         .await;
     }
 
+    #[cfg(feature = "database-surrealdb")]
+    #[tokio::test]
+    #[ignore = "requires LARAVEL_TEST_SURREALDB_URL pointing to a disposable root instance"]
+    async fn surrealdb_server_keeps_runs_and_rejects_a_stale_lease() -> laravel::Result<()> {
+        let url = crate::support::surreal_url("workflows")?;
+        let app = crate::support::surreal_fixture(application(url.to_string())).await;
+        the_database_store_keeps_runs(app).await;
+        let other = crate::support::surreal_url("takeover")?;
+        let run = crate::support::surreal_fixture(fenced_run(other.to_string())).await;
+        tokio::time::timeout(std::time::Duration::from_secs(20), stale_lease_contract(run)).await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "database-surrealdb-mem")]
+    #[tokio::test]
+    async fn surrealdb_preserves_runs_waits_and_concurrent_resumes() {
+        the_database_store_keeps_runs(application("surreal+mem://test/workflows".into()).await).await;
+    }
+
+    #[cfg(feature = "database-surrealdb-mem")]
+    #[tokio::test]
+    async fn surrealdb_prunes_finished_runs_and_their_steps_together() -> laravel::Result<()> {
+        let app = application("surreal+mem://test/prune".into()).await;
+        let run = app.workflow(Onboard { user_id: 1 }).await;
+        app.travel(3.days());
+        run.advance().await;
+        run.resume("users.1.subscribed", Subscribed { plan: "pro".into() })
+            .await;
+        run.assert_completed_with("pro");
+        let sleeping = app.workflow(Onboard { user_id: 2 }).await;
+        sleeping.assert_sleeping();
+        app.travel(3.days());
+
+        let steps = || db::table("workflow_steps").filter(db::col("run_id").eq(run.id().to_string()));
+        app.scope(async || {
+            assert!(steps().count().await? > 0);
+            db::default_connection()?
+                .query("DEFINE EVENT hold_steps ON workflow_steps WHEN $event = 'DELETE' THEN { THROW 'held' }")
+                .statement()
+                .await
+        })
+        .await?;
+        app.command("workflow:prune --hours=24").await.assert_failed();
+        app.scope(async || {
+            assert!(workflow::find(run.id()).await?.is_some());
+            assert!(steps().count().await? > 0);
+            db::default_connection()?
+                .query("REMOVE EVENT hold_steps ON workflow_steps")
+                .statement()
+                .await
+        })
+        .await?;
+        app.command("workflow:prune --hours=24")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("1 workflow run deleted.");
+        app.scope(async || {
+            assert!(workflow::find(run.id()).await?.is_none());
+            assert_eq!(steps().count().await?, 0);
+            assert!(workflow::find(sleeping.id()).await?.is_some());
+            Ok(())
+        })
+        .await
+    }
+
     #[tokio::test]
     async fn sqlite_keeps_runs() {
         let directory = crate::support::TempDir::new("workflows");
@@ -1735,6 +1806,10 @@ mod database {
 
     async fn start_fenced_run(directory: &crate::support::TempDir) -> (Application, workflow::RunId) {
         let url = format!("sqlite://{}?mode=rwc", directory.join("workflows.sqlite").display());
+        fenced_run(url).await
+    }
+
+    async fn fenced_run(url: String) -> (Application, workflow::RunId) {
         let app = Application::configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
             .with_env("WORKFLOW_STORE", "database")
@@ -1799,7 +1874,19 @@ mod database {
     #[tokio::test]
     async fn a_stale_advance_whose_lease_was_taken_over_cannot_overwrite_the_run() {
         let directory = crate::support::TempDir::new("workflows-fenced");
-        let (app, id) = start_fenced_run(&directory).await;
+        stale_lease_contract(start_fenced_run(&directory).await).await
+    }
+
+    #[cfg(feature = "database-surrealdb-mem")]
+    #[tokio::test]
+    async fn surrealdb_cannot_finish_a_workflow_from_a_stale_lease() {
+        let run = fenced_run("surreal+mem://test/workflows".into()).await;
+        tokio::time::timeout(std::time::Duration::from_secs(20), stale_lease_contract(run))
+            .await
+            .expect("both workers should finish");
+    }
+
+    async fn stale_lease_contract((app, id): (Application, workflow::RunId)) {
         let gate = app.resolve::<TakeoverGate>().await;
         let events = app.scope(async || laravel::event::fake()).await;
         let (first_worker, second_worker) = take_over_lease(&app, id, &gate).await;

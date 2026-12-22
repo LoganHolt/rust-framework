@@ -86,7 +86,8 @@ pub(crate) struct Pool {
     sqlite_in_memory: bool,
     permits: Arc<Semaphore>,
     state: Mutex<PoolState>,
-    drained: Notify,
+    /// Wakes checked-out subscriptions on close and waiters once the pool drains.
+    shutdown: Notify,
 }
 
 impl Pool {
@@ -126,7 +127,7 @@ impl Pool {
                 in_flight_closes: 0,
                 closed: false,
             }),
-            drained: Notify::new(),
+            shutdown: Notify::new(),
         });
 
         if !test_pinned
@@ -174,7 +175,7 @@ impl Pool {
             state.closed && state.checked_out == 0 && state.in_flight_closes == 0
         };
         if notify {
-            self.drained.notify_waiters();
+            self.shutdown.notify_waiters();
         }
     }
 
@@ -210,11 +211,12 @@ impl Pool {
             conns
         };
         self.spawn_close(to_close);
-        self.drained.notify_waiters();
+        self.shutdown.notify_waiters();
     }
 
     async fn close(&self) {
         self.permits.close();
+        self.shutdown.notify_waiters();
         loop {
             let (to_close, waiting) = {
                 let mut state = self.state();
@@ -228,7 +230,7 @@ impl Pool {
             if !waiting {
                 break;
             }
-            let notified = self.drained.notified();
+            let notified = self.shutdown.notified();
             {
                 let state = self.state();
                 if state.checked_out == 0 && state.in_flight_closes == 0 {
@@ -236,6 +238,13 @@ impl Pool {
                 }
             }
             notified.await;
+        }
+        #[cfg(feature = "database-surrealdb")]
+        if let Some(options) = self.options.surrealdb()
+            && !options.borrowed_transport
+            && let Some(engine) = options.engine.get()
+        {
+            let _ = engine.shutdown().await;
         }
     }
 
@@ -299,7 +308,10 @@ impl Pool {
             if let Some(depth) = entry.pending_rollback_to {
                 if depth == 0 {
                     // Roll back in place so closing doesn't destroy a private in-memory SQLite database.
-                    let _ = entry.conn.execute_simple("ROLLBACK").await;
+                    if !entry.conn.rollback_abandoned(deadline).await {
+                        self.close_in_background(entry.conn);
+                        continue;
+                    }
                 } else {
                     let sql = super::transaction::rollback_savepoint_sql(depth);
                     if entry.conn.execute_simple(&sql).await.is_err() {
@@ -468,6 +480,19 @@ impl std::fmt::Debug for Lease {
 }
 
 impl Lease {
+    // Long-lived subscriptions need a chance to release their leases before
+    // shutdown waits for every checked-out connection to drain.
+    #[cfg(feature = "database-surrealdb")]
+    pub(super) fn pool_closing(&self) -> impl Future<Output = ()> + Send + use<> {
+        let pool = Arc::clone(&self.pool);
+        async move {
+            let closing = pool.shutdown.notified();
+            if !pool.permits.is_closed() {
+                closing.await;
+            }
+        }
+    }
+
     /// Mark the connection free of unread results and open transactions, after a statement ran to completion.
     pub(crate) fn mark_clean(&mut self) {
         self.clean.store(true, Ordering::Release);
@@ -568,7 +593,7 @@ impl Drop for Lease {
             self.pool.spawn_close(vec![conn]);
         }
         if notify {
-            self.pool.drained.notify_waiters();
+            self.pool.shutdown.notify_waiters();
         }
     }
 }
@@ -663,6 +688,22 @@ pub(super) struct Pools {
 
 impl Pools {
     pub(super) fn new(mode: Mode, config: &ConnectionConfig) -> Self {
+        // SurrealDB has no savepoints. Give every test connection its own
+        // in-memory database so a commit can't reach the configured store.
+        #[cfg(feature = "database-surrealdb")]
+        let mode = if matches!(mode, Mode::Test { .. })
+            && DriverOptions::detect_driver(&config.source) == Some(Driver::SurrealDb)
+        {
+            let memory = crate::config::database::SurrealOptions::memory()
+                .namespace("laravel")
+                .database("test");
+            Mode::Test {
+                database: Some(Arc::new(Source::SurrealDb(memory))),
+                pinned: false,
+            }
+        } else {
+            mode
+        };
         let reader = (matches!(mode, Mode::Configured) && config.read.is_some()).then(|| Group::new(mode.clone()));
         let outside_transaction = (matches!(mode, Mode::Test { pinned: true, .. }) && !is_sqlite(&config.source))
             .then(|| Group::new(mode.clone()));
@@ -827,9 +868,19 @@ impl Group {
     }
 }
 
+/// Point a record user's pool at the socket the service connection lent it, if any.
+#[cfg(feature = "database-surrealdb")]
+fn on_lent_transport(mut options: DriverOptions, entry: &Entry) -> DriverOptions {
+    if let (Some(transport), Some(surreal)) = (&entry.record_user_transport, options.surrealdb_mut()) {
+        surreal.borrow_transport(transport);
+    }
+    options
+}
+
 fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result<Vec<Arc<Pool>>> {
     let config = &entry.config;
     let expected = entry.driver;
+    let isolated = expected.is_surrealdb() && matches!(mode, Mode::Test { .. });
     let targets = match mode.database() {
         Some(database) => vec![(Cow::Borrowed(database), None)],
         None => shuffled_targets(&config.source, endpoint)?,
@@ -840,9 +891,10 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
             "database `max_connections` must be greater than zero",
         ));
     }
-    if config.time_precision > 6 {
+    let max_precision = if expected.is_surrealdb() { 9 } else { 6 };
+    if config.time_precision > max_precision {
         return Err(crate::error::fail(format!(
-            "database `time_precision` must be 6 or less, not {}: databases keep at most microseconds",
+            "database `time_precision` must be {max_precision} or less for {expected}, got {}",
             config.time_precision
         )));
     }
@@ -859,6 +911,21 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
         .into_iter()
         .map(|(source, host)| {
             let options = DriverOptions::resolve(&source, &entry.base_path, host)?;
+            #[cfg(feature = "database-surrealdb")]
+            let options = on_lent_transport(options, entry);
+            #[cfg(feature = "database-surrealdb")]
+            if let Some(options) = options.surrealdb() {
+                options.check_provider(!isolated && config.password_provider.is_some())?;
+                if !isolated
+                    && (config.read.is_some() || config.write.is_some())
+                    && (options.settings.protocol.embedded()
+                        || super::driver::surreal::Options::embedded(&config.source))
+                {
+                    return Err(crate::error::fail(
+                        "embedded SurrealDB doesn't support remote read/write endpoints",
+                    ));
+                }
+            }
             if !DriverOptions::same_backend(options.driver(), expected) {
                 return Err(crate::error::fail(format!(
                     "database endpoint for `{}` doesn't use {}",
@@ -878,9 +945,13 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
                 ),
                 Mode::Test { pinned, .. } => Pool::new(
                     options,
-                    config.password_provider.clone(),
+                    if isolated {
+                        None
+                    } else {
+                        config.password_provider.clone()
+                    },
                     Arc::clone(&statements),
-                    1,
+                    if isolated { config.max_connections } else { 1 },
                     (*config.acquire_timeout).min(TEST_ACQUIRE_TIMEOUT),
                     None,
                     None,

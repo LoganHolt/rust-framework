@@ -132,7 +132,7 @@ impl DeleteIndex {
     async fn handle(self, console: &mut Console) -> Result<()> {
         // An index no model uses any more, such as one left behind by a rename, is deleted by its...
         // name...
-        let name = match __Registration::named(&self.model) {
+        let name = match __Registration::named(&self.model)? {
             Some(registration) => registration.index_of().name,
             None => {
                 let prefix = Settings::current().prefix;
@@ -186,7 +186,7 @@ async fn indexed_engine(console: &mut Console) -> Result<Option<Arc<dyn ErasedEn
 }
 
 fn find(model: &str) -> Result<&'static __Registration> {
-    __Registration::named(model).ok_or_else(|| {
+    __Registration::named(model)?.ok_or_else(|| {
         crate::error::fail(match searchable_models() {
             models if models.is_empty() => {
                 format!("no searchable model is called `{model}`, and no model is declared `#[model(searchable)]`")

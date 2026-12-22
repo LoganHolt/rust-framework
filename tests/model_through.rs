@@ -637,7 +637,8 @@ async fn aggregates_and_count_filters_reach_rows_through_the_intermediate_table(
             "an aggregate of one of many reads only the picked row"
         );
         assert!(
-            queries[1].contains("group by ") && queries[2].contains("group by "),
+            queries[1].to_ascii_lowercase().contains("group by ")
+                && queries[2].to_ascii_lowercase().contains("group by "),
             "of_many aggregates stay grouped so the picked set runs once: {queries:#?}"
         );
 
@@ -661,11 +662,16 @@ async fn aggregates_and_count_filters_reach_rows_through_the_intermediate_table(
             "through exists inlines into the main select while max stays grouped: {queries:#?}"
         );
         assert!(
-            queries[0].contains("exists (") && !queries[0].contains("group by"),
+            if db::default_connection()?.driver().is_surrealdb() {
+                let query = queries[0].to_ascii_lowercase();
+                query.contains("select *") && query.contains("limit ?") && !query.contains("group by")
+            } else {
+                queries[0].contains("exists (") && !queries[0].contains("group by")
+            },
             "through exists correlates in the main select so it stops at the first match: {queries:#?}"
         );
         assert!(
-            queries[1].contains("group by "),
+            queries[1].to_ascii_lowercase().contains("group by "),
             "through max stays grouped instead of repeating the join per parent: {queries:#?}"
         );
 
@@ -735,7 +741,7 @@ async fn of_many_picks_one_row_per_parent(app: Application) -> laravel::Result<(
 async fn of_many_picks_among_the_parents_rows_at_once(app: Application) -> laravel::Result<()> {
     app.scope(async || {
         seed().await?;
-        let grouped = |sql: &String| sql.contains("group by") && !sql.contains("row_number()");
+        let grouped = |sql: &String| sql.to_ascii_lowercase().contains("group by") && !sql.contains("row_number()");
 
         let (environments, queries) = statements(async || {
             Environment::query()

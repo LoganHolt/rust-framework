@@ -28,6 +28,8 @@ pub(crate) enum DriverOptions {
     MySql { options: MySqlOptions, mariadb: bool },
     #[cfg(feature = "database-sqlite")]
     Sqlite(SqliteOptions),
+    #[cfg(feature = "database-surrealdb")]
+    SurrealDb(super::surreal::Options),
 }
 
 impl DriverOptions {
@@ -42,6 +44,8 @@ impl DriverOptions {
             Source::MariaDb(_) => Some(Driver::MariaDb),
             #[cfg(feature = "database-sqlite")]
             Source::Sqlite(_) => Some(Driver::Sqlite),
+            #[cfg(feature = "database-surrealdb")]
+            Source::SurrealDb(_) => Some(Driver::SurrealDb),
             Source::Url(url) => match url.split_once(':').map(|(scheme, _)| scheme) {
                 #[cfg(feature = "database-postgres")]
                 Some("postgres" | "postgresql") => Some(Driver::Postgres),
@@ -51,6 +55,8 @@ impl DriverOptions {
                 Some("mariadb") => Some(Driver::MariaDb),
                 #[cfg(feature = "database-sqlite")]
                 Some("sqlite") => Some(Driver::Sqlite),
+                #[cfg(feature = "database-surrealdb")]
+                Some(scheme) if super::surreal::Options::protocol(scheme).is_some() => Some(Driver::SurrealDb),
                 _ => None,
             },
             _ => None,
@@ -111,10 +117,13 @@ impl DriverOptions {
                 }
                 Ok(Self::Sqlite(options))
             }
+            #[cfg(feature = "database-surrealdb")]
+            Driver::SurrealDb => super::surreal::Options::resolve(source, base_path, host).map(Self::SurrealDb),
             #[cfg(not(all(
                 feature = "database-postgres",
                 feature = "database-mysql",
-                feature = "database-sqlite"
+                feature = "database-sqlite",
+                feature = "database-surrealdb"
             )))]
             _ => Err(crate::error::fail("database connection uses a disabled driver")),
         }
@@ -130,17 +139,44 @@ impl DriverOptions {
             Self::MySql { mariadb: false, .. } => Driver::MySql,
             #[cfg(feature = "database-sqlite")]
             Self::Sqlite(_) => Driver::Sqlite,
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb(_) => Driver::SurrealDb,
+        }
+    }
+
+    #[cfg(feature = "database-surrealdb")]
+    pub(crate) fn surrealdb_mut(&mut self) -> Option<&mut super::surreal::Options> {
+        match self {
+            Self::SurrealDb(options) => Some(options),
+            #[cfg(any(
+                feature = "database-postgres",
+                feature = "database-mysql",
+                feature = "database-sqlite"
+            ))]
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "database-surrealdb")]
+    pub(crate) fn surrealdb(&self) -> Option<&super::surreal::Options> {
+        match self {
+            Self::SurrealDb(options) => Some(options),
+            #[cfg(any(
+                feature = "database-postgres",
+                feature = "database-mysql",
+                feature = "database-sqlite"
+            ))]
+            _ => None,
         }
     }
 
     /// Returns whether two sources target the same underlying driver engine (MySQL and MariaDB share one).
-    pub(crate) const fn same_backend(a: Driver, b: Driver) -> bool {
-        matches!(
-            (a, b),
-            (Driver::Postgres, Driver::Postgres)
-                | (Driver::Sqlite, Driver::Sqlite)
-                | (Driver::MySql | Driver::MariaDb, Driver::MySql | Driver::MariaDb)
-        )
+    pub(crate) fn same_backend(a: Driver, b: Driver) -> bool {
+        a == b
+            || matches!(
+                (a, b),
+                (Driver::MySql, Driver::MariaDb) | (Driver::MariaDb, Driver::MySql)
+            )
     }
 
     /// The server and user the connection logs in to, and its password, which a password provider
@@ -174,6 +210,8 @@ impl DriverOptions {
             )),
             #[cfg(feature = "database-sqlite")]
             Self::Sqlite(_) => None,
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb(options) => options.login(),
         }
     }
 
@@ -192,12 +230,18 @@ impl DriverOptions {
             }),
             #[cfg(feature = "database-sqlite")]
             Self::Sqlite(_) => None,
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb(options) => options.address(),
         }
     }
 }
 
-#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
-fn format_host_port(host: &str, port: u16) -> String {
+#[cfg(any(
+    feature = "database-postgres",
+    feature = "database-mysql",
+    feature = "database-surrealdb"
+))]
+pub(super) fn format_host_port(host: &str, port: u16) -> String {
     if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
@@ -207,7 +251,11 @@ fn format_host_port(host: &str, port: u16) -> String {
 
 /// Splits an address such as `replica-1:5432` or `[::1]:5432` into its host and port. An address
 /// without a port, including a bare IPv6 address, keeps the source's port.
-#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+#[cfg(any(
+    feature = "database-postgres",
+    feature = "database-mysql",
+    feature = "database-surrealdb"
+))]
 pub(crate) fn host_and_port(address: &str) -> Result<(&str, Option<u16>)> {
     let (host, port) = match address.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
         Some((host, "")) => (host, None),

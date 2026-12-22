@@ -273,11 +273,13 @@ async fn scopes_and_negated_column_helpers_filter_models_and_tables(app: Applica
 
 on_each_database! {
     typed_columns_compare_with_subqueries => "laravel_model_subqueries",
-    unions_of_model_queries_pluck_typed_columns => "laravel_model_union_pluck",
     grouped_model_queries_check_existence => "laravel_model_grouped_exists",
-    unions_of_model_queries_order_by_typed_columns => "laravel_model_union_orders",
     scopes_and_negated_column_helpers_filter_models_and_tables => "laravel_model_scopes",
     models_read_rows_after_a_column_is_added => "laravel_model_added_column",
+
+    @sql_only
+    unions_of_model_queries_pluck_typed_columns => "laravel_model_union_pluck",
+    unions_of_model_queries_order_by_typed_columns => "laravel_model_union_orders",
 }
 
 /// A migration that adds a column while the application runs, as in a rolling deploy, doesn't

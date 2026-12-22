@@ -229,7 +229,7 @@ impl CacheManager {
                     name,
                     config,
                     "the database cache store needs a database driver feature: `database-sqlite`, \
-                     `database-postgres` or `database-mysql`",
+                     `database-postgres`, `database-mysql` or `database-surrealdb`",
                 )),
             },
             #[cfg(feature = "redis")]

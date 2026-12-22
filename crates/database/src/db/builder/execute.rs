@@ -92,6 +92,15 @@ impl Execution {
                     }))
                 };
                 probe.columns = vec![column(ColumnName::Star).into()];
+                // `INFO FOR TABLE` describes one table at a time...
+                if self.connection.driver().is_surrealdb() && !select.joins.is_empty() {
+                    let name = qualifiers.join(".");
+                    let source = std::iter::once(&select.from)
+                        .chain(select.joins.iter().map(|j| &j.source))
+                        .find(|source| source.qualifier().as_deref() == Some(name.as_str()))
+                        .ok_or_else(|| crate::error::fail("cannot expand this SurrealDB wildcard"))?;
+                    probe = Select::new(source.clone());
+                }
                 let names = self.query(Statement::Select(&probe)).column_names().await?;
                 expanded.extend(
                     names
@@ -104,17 +113,7 @@ impl Execution {
     }
 
     fn query(&self, statement: Statement<'_>) -> Query<'static> {
-        let sql = match compile(self.connection.driver(), statement) {
-            Ok(sql) => sql,
-            Err(error) => return Query::failed(error.at(self.location)),
-        };
-        let mut query = self.connection.query(AssertSqlSafe(sql.text)).at(self.location);
-        for value in sql.bindings {
-            query = query.bind(value);
-        }
-        if !sql.pending_vectors.is_empty() {
-            query = query.with_pending_vectors(sql.pending_vectors);
-        }
+        let mut query = self.connection.query("").at(self.location).compile(statement);
         if self.use_write_connection {
             query = query.use_write_connection();
         }
@@ -124,7 +123,7 @@ impl Execution {
 }
 
 #[track_caller]
-fn require_row<T>(query: impl Future<Output = Result<Option<T>>>) -> impl Future<Output = Result<T>> {
+pub(super) fn require_row<T>(query: impl Future<Output = Result<Option<T>>>) -> impl Future<Output = Result<T>> {
     let location = Location::caller();
     async move {
         query
@@ -477,7 +476,10 @@ impl QueryRef<'_> {
     }
 
     fn delete_rows(&self) -> impl Future<Output = Result<u64>> + use<> {
-        let query = self.prepare(Statement::Delete(self.select));
+        let query = self.prepare(Statement::Delete {
+            query: self.select,
+            returning_ids: false,
+        });
         async move { query.delete().await }
     }
 
@@ -1018,7 +1020,7 @@ impl Builder {
     ///
     /// MySQL updates the rows that conflict on any unique index, whatever `unique_by` names, and
     /// needs version 8.0.19 or later. PostgreSQL and SQLite need a unique index on exactly the
-    /// `unique_by` columns.
+    /// `unique_by` columns. On SurrealDB, a conflict on another unique key fails the write.
     ///
     /// # Errors
     /// Fails when `unique_by` or `updates` is empty, when the rows have different columns, or when
@@ -1107,7 +1109,7 @@ impl Builder {
     /// Insert one row and return the value of its integer key column, `column`.
     ///
     /// On PostgreSQL and SQLite, the insert reads the key with `returning`. On MySQL and MariaDB,
-    /// it reads the row's auto-increment value.
+    /// it reads the row's auto-increment value. On SurrealDB, it reads the record's integer key.
     ///
     /// ```no_run
     /// # async fn example() -> laravel::Result<()> {
@@ -1229,6 +1231,7 @@ impl<M> Builder<M> {
 
     /// Update matching rows with `values` and return the first updated row as `T`, or `None` when
     /// no row matched. Only PostgreSQL and SQLite support `UPDATE ... RETURNING`.
+    /// SurrealDB uses `RETURN` with the selected columns, or `RETURN AFTER` for the whole record.
     #[track_caller]
     pub(super) fn update_returning_first<T: FromRow>(
         &self,
@@ -1311,7 +1314,7 @@ impl<M> Builder<M> {
 
     /// Resolve, compile, and bind. A failure becomes a query that returns the error when it runs.
     #[track_caller]
-    fn prepare(&self, statement: Statement<'_>) -> Query<'static> {
+    pub(super) fn prepare(&self, statement: Statement<'_>) -> Query<'static> {
         self.query_ref(self.call_site()).prepare(statement)
     }
 

@@ -1609,6 +1609,8 @@ pub struct JoinTable {
     /// The type column of a `#[morph_to_many]` or `#[morphed_by_many]` relation's join table, with
     /// the morph name that the relation's rows hold in it.
     pub morph: Option<JoinMorph>,
+    /// The tables the edge points from and to, in that order.
+    pub(super) endpoints: Option<(&'static str, &'static str)>,
 }
 
 impl JoinTable {
@@ -1622,6 +1624,7 @@ impl JoinTable {
             created_at: None,
             updated_at: None,
             morph: None,
+            endpoints: None,
         }
     }
 
@@ -1635,6 +1638,25 @@ impl JoinTable {
             created_at: J::__CREATED_AT,
             updated_at: J::__UPDATED_AT,
             morph: None,
+            endpoints: None,
+        }
+    }
+
+    /// Use the join table's rows as SurrealDB edges between the given tables.
+    #[must_use]
+    pub const fn edge(mut self, from: &'static str, to: &'static str) -> Self {
+        self.endpoints = Some((from, to));
+        self
+    }
+
+    pub(super) fn source(&self) -> Source {
+        match self.endpoints {
+            Some((from, to)) => Source(SourceKind::Edge {
+                table: self.table,
+                from,
+                to,
+            }),
+            None => Source::from(self.table),
         }
     }
 
@@ -2021,15 +2043,17 @@ impl Plan<'_> {
                 query.filter(col(format!("{}.{}", self.related_table, morph)).eq(self.parent_morph))
             }
             PlanKind::Has { morph: None } | PlanKind::BelongsTo => query,
-            PlanKind::BelongsToMany(JoinTable {
-                table,
-                related_column,
-                morph,
-                ..
-            }) => {
+            PlanKind::BelongsToMany(
+                join @ JoinTable {
+                    table,
+                    related_column,
+                    morph,
+                    ..
+                },
+            ) => {
                 let on = col(format!("{table}.{related_column}"))
                     .eq(col(format!("{}.{}", self.related_table, self.related_column)));
-                let query = query.join(*table, on);
+                let query = query.join(join.source(), on);
                 match morph {
                     Some(JoinMorph { column, name }) => query.filter(col(format!("{table}.{column}")).eq(*name)),
                     None => query,

@@ -76,8 +76,9 @@ impl DatabaseManager {
 
 impl Refresh {
     /// How the connection named `name` connects. Every connection runs in the test's transaction,
-    /// except an in-memory database, which each pool has its own of, so the test's queries and the
-    /// ones outside its transaction must share one connection.
+    /// except an in-memory database, which each pool has its own of. On SQLite, the test's queries
+    /// and the ones outside its transaction must share one connection. On SurrealDB, sessions
+    /// share the pool's in-memory store without sharing a transaction.
     pub(in crate::db) fn mode(&self, name: &str) -> Mode {
         if name != self.connection {
             return Mode::Test {
@@ -297,10 +298,11 @@ impl Slot {
     /// A crate's unit tests, and each `seed_once` seeder, have slots of their own, so tests built or
     /// seeded differently don't rebuild each other's. An in-memory database needs none.
     fn lease(entry: &Entry, unit_tests: bool, seed: Option<&str>) -> Result<Option<Self>> {
-        if is_in_memory(entry) {
+        let database = Database::of(entry)?;
+        #[cfg(any(feature = "database-sqlite", feature = "database-surrealdb"))]
+        if matches!(database, Database::Memory) {
             return Ok(None);
         }
-        let database = Database::of(entry)?;
         let directory = std::env::temp_dir().join("laravel-rust-test-databases");
         std::fs::create_dir_all(&directory)?;
         let prefix = database.slot_prefix(unit_tests, seed);
@@ -330,6 +332,10 @@ impl Slot {
 
 /// The database a connection's slots are numbered copies of.
 enum Database {
+    /// Each pool gets its own in-memory SQLite database or isolated SurrealDB store.
+    /// Neither needs a shared slot.
+    #[cfg(any(feature = "database-sqlite", feature = "database-surrealdb"))]
+    Memory,
     #[cfg(feature = "database-postgres")]
     Postgres(PostgresOptions, String),
     #[cfg(feature = "database-mysql")]
@@ -361,8 +367,20 @@ impl Database {
                 let name = options.database.clone().ok_or_else(unnamed)?;
                 Ok(Self::MySql(options, mariadb, name))
             }
+            #[cfg(feature = "database-surrealdb")]
+            DriverOptions::SurrealDb(_) => {
+                if !cfg!(feature = "database-surrealdb-mem") {
+                    return Err(crate::error::fail(
+                        "refreshing SurrealDB tests requires `database-surrealdb-mem`",
+                    ));
+                }
+                Ok(Self::Memory)
+            }
             #[cfg(feature = "database-sqlite")]
             DriverOptions::Sqlite(options) => {
+                if options.in_memory || options.filename == std::path::Path::new(":memory:") {
+                    return Ok(Self::Memory);
+                }
                 let path = options.filename.clone();
                 Ok(Self::Sqlite(options, path))
             }
@@ -371,7 +389,9 @@ impl Database {
 
     /// The name of the slots' lock files, unique to the driver and the database's name or path.
     fn key(&self) -> String {
-        let identity = match self {
+        let identity: String = match self {
+            #[cfg(any(feature = "database-sqlite", feature = "database-surrealdb"))]
+            Self::Memory => "memory".to_owned(),
             #[cfg(feature = "database-postgres")]
             Self::Postgres(_, name) => format!("postgres:{name}"),
             #[cfg(feature = "database-mysql")]
@@ -392,6 +412,8 @@ impl Database {
             None => unit.to_owned(),
         };
         let name: Option<usize> = match self {
+            #[cfg(any(feature = "database-sqlite", feature = "database-surrealdb"))]
+            Self::Memory => None,
             #[cfg(feature = "database-postgres")]
             Self::Postgres(_, name) => Some(name.len()),
             #[cfg(feature = "database-mysql")]
@@ -416,7 +438,10 @@ impl Database {
     /// The slot named by `suffix`, such as `1`: `laravel_test_1` for `laravel_test`, or
     /// `database_1.sqlite` for `database.sqlite`.
     fn slot(&self, suffix: &str) -> Source {
+        let _ = suffix;
         match self {
+            #[cfg(any(feature = "database-sqlite", feature = "database-surrealdb"))]
+            Self::Memory => unreachable!("an in-memory database has no slot"),
             #[cfg(feature = "database-postgres")]
             Self::Postgres(options, name) => Source::Postgres(options.clone().database(format!("{name}_{suffix}"))),
             #[cfg(feature = "database-mysql")]
@@ -444,16 +469,6 @@ impl Database {
             }
         }
     }
-}
-
-/// Whether the connection is to an in-memory SQLite database, which each pool has its own of.
-fn is_in_memory(entry: &Entry) -> bool {
-    #[cfg(feature = "database-sqlite")]
-    if let Ok(DriverOptions::Sqlite(options)) = DriverOptions::resolve(&entry.config.source, &entry.base_path, None) {
-        return options.in_memory || options.filename == std::path::Path::new(":memory:");
-    }
-    let _ = entry;
-    false
 }
 
 #[cfg(all(test, unix, feature = "database-sqlite"))]

@@ -34,6 +34,8 @@ mod missing_database;
 pub mod refresh;
 #[doc(hidden)]
 pub mod schema_dump;
+#[cfg(feature = "database-surrealdb")]
+mod surreal;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -239,7 +241,9 @@ impl<'m> Migrator<'m> {
     /// Load a schema dump, which creates the `migrations` table and records the migrations it
     /// squashed, so drop the table first.
     pub async fn load_schema(&self, dump: &schema_dump::SchemaFile) -> Result<()> {
-        if self.table_exists().await? {
+        // SurrealDB drops the empty table inside the transaction that loads the dump...
+        if !self.connection.driver().is_surrealdb() && self.table_exists().await? {
+            schema_dump::validate(&self.connection, dump).await?;
             self.connection.schema().drop("migrations").await?;
         }
         schema_dump::load(&self.connection, dump).await.map_err(|error| {
@@ -251,6 +255,10 @@ impl<'m> Migrator<'m> {
     /// Run the pending migrations in one new batch, and return how many migrations ran. Before
     /// each migration runs, `migrate` calls `starting` with its name.
     pub async fn migrate(&self, mut starting: impl FnMut(&str)) -> Result<usize> {
+        #[cfg(feature = "database-surrealdb")]
+        if self.connection.driver().is_surrealdb() {
+            surreal::require_transactions(&self.connection)?;
+        }
         self.create_table().await?;
         let ran = self.ran().await?;
         let pending = self.pending(&ran);
@@ -271,7 +279,11 @@ impl<'m> Migrator<'m> {
 
         let rows = self
             .connection
-            .query("SELECT migration, batch FROM migrations ORDER BY batch, migration")
+            .query(if self.connection.driver().is_surrealdb() {
+                "SELECT `migration`, `batch` FROM `migrations` ORDER BY `batch`, `migration`"
+            } else {
+                "SELECT migration, batch FROM migrations ORDER BY batch, migration"
+            })
             .use_write_connection()
             .select()
             .await?;
@@ -321,6 +333,15 @@ impl<'m> Migrator<'m> {
 }
 
 async fn record(tx: &mut Transaction<'_>, name: &str, batch: i64) -> Result<()> {
+    if tx.driver().is_surrealdb() {
+        crate::db::query!(
+            tx,
+            "CREATE `migrations` SET `migration` = {name}, `batch` = {batch} RETURN VALUE id"
+        )
+        .insert()
+        .await?;
+        return Ok(());
+    }
     crate::db::query!(tx, "INSERT INTO migrations (migration, batch) VALUES ({name}, {batch})")
         .insert()
         .await?;

@@ -4,6 +4,15 @@
 - [Configuration](#configuration)
     - [Drivers](#drivers)
     - [SQLite](#sqlite)
+    - [SurrealDB](#surrealdb)
+        - [Connecting to SurrealDB](#surrealdb-connections)
+        - [Embedded databases](#surrealdb-embedded)
+        - [Creating and testing a model](#surrealdb-books)
+        - [Running SurrealQL](#surrealql)
+        - [Storing documents](#surrealdb-documents)
+        - [Connecting records](#surrealdb-relations)
+        - [Listening for changes](#surrealdb-live-queries)
+        - [Using Laravel services](#surrealdb-services)
     - [Defining more connections](#defining-more-connections)
     - [Time precision](#time-precision)
     - [Connection options and session initialization](#typed-options-and-session-policy)
@@ -36,9 +45,9 @@
 <a name="introduction"></a>
 ## Introduction
 
-Almost every modern web application interacts with a database. Laravel provides first-party support for PostgreSQL, MySQL, MariaDB, and SQLite, whether you are working with raw SQL via `db::query!`, the fluent [query builder](queries.md), or [models](models.md).
+Almost every modern web application interacts with a database. Laravel provides first-party support for PostgreSQL, MySQL, MariaDB, and SQLite, whether you are working with raw SQL via `db::query!`, the fluent [query builder](queries.md), or [models](models.md). Enable [SurrealDB](#surrealdb) to use the same APIs with SurrealQL.
 
-Most of your application's queries will go through models and the query builder. This guide walks through configuring your database connections, working with transactions and read replicas, and writing raw SQL when a query is clearest in SQL itself. To create and modify tables, see [migrations](migrations.md).
+Most of your application's queries will go through models and the query builder. This guide walks through configuring your database connections, working with transactions and read replicas, and writing a query in your database's own language. To create and modify tables, see [migrations](migrations.md).
 
 <a name="configuration"></a>
 ## Configuration
@@ -50,7 +59,7 @@ DB_CONNECTION=postgres
 DATABASE_URL=postgres://postgres@127.0.0.1/laravel
 ```
 
-Laravel selects the driver from the URL scheme: `postgres://`, `mysql://`, `mariadb://`, or `sqlite:`. Although MySQL and MariaDB share a wire protocol, their SQL syntax differs in places, so use `mariadb://` for MariaDB servers so the query builder generates MariaDB-compatible SQL.
+Laravel selects the driver from the URL scheme: `postgres://`, `mysql://`, `mariadb://`, `sqlite:`, or `surreal://`. Although MySQL and MariaDB share a wire protocol, their SQL syntax differs in places, so use `mariadb://` for MariaDB servers so the query builder generates MariaDB-compatible SQL.
 
 <a name="drivers"></a>
 ### Drivers
@@ -67,6 +76,9 @@ laravel-rust = { version = "0.1", features = ["database-postgres", "database-sql
 | `database-postgres` | PostgreSQL |
 | `database-mysql` | MySQL and MariaDB |
 | `database-sqlite` | SQLite |
+| `database-surrealdb` | SurrealDB over WebSocket or HTTP |
+| `database-surrealdb-mem` | SurrealDB in memory |
+| `database-surrealdb-kv` | SurrealDB on disk using SurrealKV |
 
 Without a driver feature, the `laravel::db` module doesn't exist, and the database session, cache, and queue drivers can't run.
 
@@ -87,6 +99,408 @@ You may also set SQLite's [`journal_mode`](https://www.sqlite.org/pragma.html#pr
 ```ini
 DATABASE_URL=sqlite://storage/app/database.sqlite?mode=rwc&journal_mode=wal&synchronous=normal
 ```
+
+<a name="surrealdb"></a>
+### SurrealDB
+
+Enable `database-surrealdb` to connect to a SurrealDB 4.1 server. Laravel uses the [Rust SDK](https://docs.rs/surrealdb/4.1.2/surrealdb/) and speaks SurrealQL. The integration tests use SDK and server 4.1.2.
+
+Let's build a library catalog. We'll create a book, then use a transaction to record each new copy. You can follow along in a [new Laravel application](installation.md#creating-your-application) or run the [tests](#surrealdb-books) entirely in memory.
+
+In your application's `Cargo.toml`, replace `database-postgres` on `laravel-rust` with `database-surrealdb`. Enable `database-surrealdb-mem` for tests. Use the same source for both entries and keep your application's other features. For example, to try the driver from a local checkout, put the `rust-framework` directory next to your application and use `path` in both entries.
+
+```toml
+[dependencies]
+laravel-rust = { path = "../rust-framework", features = ["database-surrealdb", "redis", "sqs"] }
+
+[dev-dependencies]
+laravel-rust = { path = "../rust-framework", features = ["database-surrealdb-mem"] }
+```
+
+<a name="surrealdb-connections"></a>
+#### Connecting to SurrealDB
+
+If you don't already have a server, you can start a temporary one with [Docker](https://surrealdb.com/docs/running/docker). Run these commands in Bash or Zsh with OpenSSL installed. Port 8001 is only available on your machine, leaving port 8000 free for `laravel dev`. To run just the tests, skip to [the in-memory configuration](#surrealdb-embedded).
+
+```shell
+export SURREAL_PASS="$(openssl rand -hex 24)"
+docker run --rm -d --name laravel-surrealdb -p 127.0.0.1:8001:8000 \
+    -e SURREAL_USER=root -e SURREAL_PASS surrealdb/surrealdb:v4.1.2 start mem://
+```
+
+In your application's `.env` file, set the connection name and URL. The first segment of the path is the namespace (`library`) and the second is the database (`catalog`). Run your application and the commands below from the same terminal so Laravel can [read the password](configuration.md#environment-configuration) from your environment.
+
+```ini
+DB_CONNECTION=surrealdb
+DATABASE_URL="surreal://root:${SURREAL_PASS}@127.0.0.1:8001/library/catalog"
+```
+
+You can now [create the catalog](#surrealdb-books). This server keeps its data between commands. When you're finished, `docker stop laravel-surrealdb` stops the server and discards its data.
+
+On an existing server, use an account with the permissions your application needs. For example, if `dev` is a user defined on the `library` namespace and your server listens on the default port, use the following URL.
+
+```ini
+DB_CONNECTION=surrealdb
+DATABASE_URL=surreal://dev@127.0.0.1:8000/library/catalog?auth_level=namespace
+```
+
+Supply the password using a [password provider](#short-lived-passwords), or include a percent-encoded password in the URL's user information. For a local instance with a root user, omit `auth_level`. Select `auth_level=database` for a database user. Only set `auth_level=none` on a server you intentionally run without authentication.
+
+| URL scheme | Connection | Transaction closures and migrations | Live queries |
+| --- | --- | --- | --- |
+| `surreal://` or `surreal+ws://` | WebSocket on port 8000 | Yes | Yes |
+| `surreal+wss://` | Secure WebSocket on port 443 | Yes | Yes |
+| `surreal+http://` or `surreal+https://` | HTTP on port 8000 or HTTPS on port 443 | No | No |
+| `surreal+mem://` | In memory, with `database-surrealdb-mem` | Yes | No |
+| `surreal+kv://` | On disk, with `database-surrealdb-kv` | Yes | No |
+
+For a TLS-enabled server or [SurrealDB Cloud](https://surrealdb.com/docs/operate/instances/connect/via-sdk), use `surreal+wss://writer@db.example.org/library/catalog?auth_level=database` with the host assigned to your instance. Laravel verifies the hostname and certificate. Use `sslrootcert` for a private certificate authority, and supply `sslcert` and `sslkey` together for a client certificate.
+
+If you have a [bearer grant](https://surrealdb.com/docs/reference/query-language/statements/access), specify the scope and name of the [access method](https://surrealdb.com/docs/reference/query-language/statements/define/access). For example, `surreal+wss://db.example.org/library/catalog?auth_level=database&access=readers` signs in through the `readers` method on the `catalog` database. Omit the username and password. The [password provider](#short-lived-passwords) receives `readers` as the username and returns the grant key for each new connection. You can also set `bearer_access` and `bearer_key` on `SurrealOptions`.
+
+For a short-lived database token, omit the username and use `?auth_level=token` with a password provider. The provider receives `token` as the username and returns the token used to authenticate with the database. A Cloud management token cannot authenticate database queries. Choose a `max_lifetime` shorter than the token lifetime. The pool asks for a fresh token when it replaces a connection. If an active query encounters an expired session, Laravel reports the error without replaying the query.
+
+To apply table `PERMISSIONS` for a signed-in end user, pass that user's [record access](https://surrealdb.com/docs/reference/query-language/statements/define/access) token to `as_record_user`. Queries on the connection it gives you run as that user, so `$auth` rules decide what they see and change.
+
+```rust
+use laravel::db;
+
+let titles = db::default_connection()?
+    .as_record_user(token, async |reader| {
+        reader.table("books").pluck::<String>("title").await
+    })
+    .await?;
+```
+
+The user gets sessions of their own, signed in before the first query and closed when the closure ends. Over WebSocket they share one of the service connection's sockets. Over HTTP they connect for themselves. Laravel never moves a session between the service identity and a user. Models and the `db::` functions keep using the service connection, so run the user's queries on the connection passed to the closure. A rejected or expired token fails the first query. Embedded engines don't sign users in and refuse the call.
+
+<a name="surrealdb-embedded"></a>
+#### Embedded databases
+
+To run the [catalog tests](#surrealdb-books) without a server, set the following variables in `.env`. If you want to run the application itself in memory, enable `database-surrealdb-mem` under `[dependencies]` as well.
+
+```ini
+DB_CONNECTION=surrealdb
+DATABASE_URL=surreal+mem://library/catalog
+```
+
+Both embedded features include the base driver. The first path component after the scheme names the namespace. All connections in one pool share the same store. A second in-memory pool gets a separate database, even when the URLs match.
+
+To keep data between runs, enable `database-surrealdb-kv` and supply a directory. Relative paths start at the application's base path. Give each store its own directory and close it before reopening it.
+
+```ini
+DB_CONNECTION=surrealdb
+DATABASE_URL=surreal+kv://library/catalog?path=storage%2Fcatalog
+```
+
+<a name="surrealdb-books"></a>
+#### Creating and testing a model
+
+Create a [migration](migrations.md#generating-migrations) for the catalog. We'll store the number of copies on each book and keep a separate row for every copy we add.
+
+```shell
+laravel make:migration create_books_table
+```
+
+Replace the contents of the generated file in `database/migrations` with the following migration.
+
+```rust
+use laravel::db::Transaction;
+
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    tx.schema()
+        .create("books", |table| {
+            table.id();
+            table.string("title");
+            table.json("details").nullable();
+            table.big_integer("copies").unsigned().default(0_i64);
+        })
+        .await?;
+
+    tx.schema()
+        .create("stock_entries", |table| {
+            table.id();
+            table.big_integer("book_key");
+        })
+        .await
+}
+```
+
+If you're using WebSocket or SurrealKV, run `laravel migrate` and check that `laravel migrate:status` lists the migration as run. An embedded in-memory database lasts only as long as its pool, so a separate `migrate` command can't prepare it for another process. The [test application](testing.md#refreshing-the-database) runs the migrations itself.
+
+Next, define the [model](models.md#declaring-models) in `src/models/book.rs`. The `#[default]` attribute lets us omit `copies` when creating a book. We'll use the optional `details` field in a [document query](#surrealdb-documents) later.
+
+```rust
+use laravel::model::model;
+
+#[model]
+pub struct Book {
+    pub id: i64,
+    pub title: String,
+    #[default]
+    pub copies: u64,
+}
+```
+
+Add `mod book;` and `pub use book::Book;` to `src/models/mod.rs`. Now create `tests/books.rs` to try the model.
+
+```rust
+use laravel::model::{create, update};
+use laravel::testing::prelude::*;
+
+use app::models::Book;
+
+#[laravel::test]
+async fn a_book_can_be_renamed_and_removed(app: Application) -> laravel::Result<()> {
+    let mut book = create!(Book { title: "The Night Sky" }).await?;
+    let id = book.id;
+
+    assert_eq!(book.copies, 0);
+
+    update!(book { title: "Moon Atlas" }).await?;
+
+    let saved = Book::find_or_fail(id).await?;
+    assert_eq!(saved.title, "Moon Atlas");
+
+    saved.delete().await?;
+    app.assert_database_missing("books", json!({ "id": id })).await;
+
+    Ok(())
+}
+```
+
+Run `cargo test --test books`. New applications call `refresh_database` in `src/testing.rs`, so each test gets its own in-memory store, even when your application connects to a server. The test uses the generated key. Laravel supplies the `books` table when looking up the [record ID](models.md#primary-keys).
+
+<a name="surrealql"></a>
+#### Running SurrealQL
+
+For ordinary reads and writes, use the [query builder](queries.md) and [models](models.md). When you need a native operation, you can use SurrealQL and the builder in the same transaction. Add the following method to `src/models/book.rs` to increment the number of copies without first reading the count.
+
+```rust
+use laravel::db::{self, RecordId, values};
+
+impl Book {
+    pub async fn add_copy(book_id: i64) -> laravel::Result<Option<u64>> {
+        db::transaction_with_attempts(3, async |tx| {
+            let book = RecordId::new("books", book_id);
+            let copies = db::query!(tx, "UPDATE ONLY {book} SET copies += 1 RETURN VALUE copies")
+                .scalar::<u64>()
+                .await?;
+
+            if copies.is_some() {
+                db::table("stock_entries").insert(values! { book_key: book_id }).await?;
+            }
+
+            Ok(copies)
+        })
+        .await
+    }
+}
+```
+
+The macro binds the table and key as a single `RecordId`. Both statements join the transaction on the default connection. If the insert fails, the increment rolls back. If the book is missing, the method returns `None`.
+
+Add this test to `tests/books.rs` and run `cargo test --test books` again. The model and the stock entry should agree after the transaction commits.
+
+```rust
+#[laravel::test]
+async fn adding_a_copy_records_the_change(app: Application) -> laravel::Result<()> {
+    let book = create!(Book { title: "The Night Sky" }).await?;
+
+    assert_eq!(Book::add_copy(book.id).await?, Some(1));
+    assert_eq!(Book::find_or_fail(book.id).await?.copies, 1);
+
+    app.assert_database_has("stock_entries", json!({ "book_key": book.id }))
+        .await;
+
+    Ok(())
+}
+```
+
+Laravel retries a transaction on a confirmed write conflict when you use `transaction_with_attempts`. When the server's reply is lost, the write may already have committed. Laravel returns an error without replaying it. Schedule external work [after commit](#after-commit-work-from-business-logic).
+
+SurrealDB doesn't support savepoints. Pass the current transaction to helpers or let queries on the same connection join it. A nested `begin` fails before sending a query. HTTP connections can run a complete `BEGIN TRANSACTION` and `COMMIT TRANSACTION` batch using `statement`. Use WebSocket or an embedded engine for transaction closures and migrations.
+
+Transaction closures use the SDK's default snapshot isolation. To request another mode, send a complete [SurrealQL transaction](https://surrealdb.com/docs/reference/query-language/statements/begin) in a single query. For example, use `BEGIN TRANSACTION READ ONLY MAX STALENESS 1s` before a read that can tolerate a stale result. SurrealKV rejects `ISOLATION LEVEL SERIALIZABLE`. An unsupported mode returns an error.
+
+If a query already uses [SurrealQL parameters](https://surrealdb.com/docs/reference/query-language/language-primitives/parameters), bind each name once with `bind_named`. For example, a list of `RecordId` values keeps each key's type, even when a UUID and a string have the same spelling.
+
+```rust
+use laravel::db::{Connection, RecordId};
+
+pub async fn titles(db: &Connection, ids: &[RecordId]) -> laravel::Result<Vec<String>> {
+    db.query("SELECT VALUE title FROM books WHERE id INSIDE $books ORDER BY title")
+        .bind_named("books", ids)
+        .select_as::<String>()
+        .await
+}
+```
+
+You may also pass `include_str!("books.surql")` to `query`. Pass names without the leading `$`. Use one binding style per query. Laravel rejects duplicate names, unused names and protected session parameters. SurrealDB reserves `$access`, `$auth`, `$session` and `$token`. Choose other names for your `LET` bindings and `FOR` loops. Decode an array of record links in a field as `Vec<RecordId>`.
+
+For most queries, [derive `db::FromRow`](#mapping-rows-to-structs) and use `db::RecordId` for links. If you use the SDK directly, add `surrealdb = { version = "4.1.2", default-features = false }` to your dependencies. Then `db::Surreal` can bind an object and read a whole row with the SDK's `SurrealValue` implementation. This keeps nested record links in their native form. With `SELECT VALUE`, `db::Surreal` decodes the selected value itself. The SDK uses `#[surreal(rename = "...")]` for field names. Laravel's `#[db(rename = "...")]` applies to `db::FromRow`, and Serde's rename attributes apply to `db::Json`.
+
+```rust
+use laravel::db::{Connection, Surreal};
+use surrealdb::types::{RecordId, SurrealValue};
+
+#[derive(SurrealValue)]
+struct Edition {
+    #[surreal(rename = "relatedBooks")]
+    related: Vec<RecordId>,
+    title: String,
+}
+
+async fn publish(db: &Connection, edition: Edition) -> laravel::Result<Option<Edition>> {
+    let saved = db.query("CREATE editions CONTENT $edition RETURN title, relatedBooks")
+        .bind_named("edition", Surreal(edition))
+        .select_one_as::<Surreal<Edition>>()
+        .await?;
+
+    Ok(saved.map(|Surreal(edition)| edition))
+}
+```
+
+`db::RecordId` holds integer, string and UUID keys, and compound keys made of lists or named parts. A part may be a boolean, integer, string, UUID, timestamp, record link, or a nested list or object. Give it a range key to select every record between two keys.
+
+```rust
+use laravel::db::{RecordId, RecordKey, RecordKeyPart, RecordKeyRange};
+use std::ops::Bound;
+
+fn reading_key(station: &str, sequence: i64) -> RecordKey {
+    vec![RecordKeyPart::from(station), RecordKeyPart::from(sequence)].into()
+}
+
+let early_readings = RecordId::new(
+    "readings",
+    RecordKeyRange::new(
+        Bound::Included(reading_key("north", 1)),
+        Bound::Excluded(reading_key("north", 9)),
+    ),
+);
+let ids = db
+    .query("SELECT VALUE id FROM $range")
+    .bind_named("range", &early_readings)
+    .select_as::<RecordId>()
+    .await?;
+```
+
+A float, decimal or duration has no exact equality, so Laravel refuses one as a key part. For such a key, bind the SDK's `surrealdb::types::RecordId` in `db::Surreal` and read it with `select_as::<Surreal<RecordId>>()`.
+
+Bind a `std::time::Duration` to store a native `duration`, and read one back with `try_get::<Duration>`. The SQL drivers have no elapsed-time type and refuse it.
+
+- Use `{value}` captures as usual and double literal braces in SurrealQL objects. Laravel reserves `$_p1`, `$_p2` and so on for captures. You may also write those placeholders yourself with `query` and `bind`. Keep `USE` and session options in the connection configuration.
+- A bound `Option::None` becomes `NONE`. Bind `db::Value::json(serde_json::Value::Null)` to store `NULL` where the schema permits it. See [Storing documents](#surrealdb-documents) for how these values affect `MERGE`.
+- A read returns rows from the last statement and checks every statement for errors. Use `select_result_sets` to read all results in order. Project fields explicitly when reading a tuple or an optional field. A wildcard can omit absent fields, and SurrealDB orders object keys by name. Alias computed fields before reading them by name.
+- Use `RETURN VALUE id` for an inserted ID, `RETURN AFTER` for a changed record and `RETURN BEFORE` for a deleted record. Use `statement` for `RETURN NONE`. A suppressed result cannot tell Laravel how many records changed.
+- A `cursor` can yield rows before the server confirms success. Read it to completion before committing a transaction. Dropping a cursor early inside a transaction prevents the commit. Laravel buffers `ONLY` and `RETURN` results to preserve array-valued fields. The embedded engines can stream rows as they're read. Over WebSocket and HTTP, the 4.1.2 SDK buffers the result before yielding rows. For large jobs, use [`chunk_by_id` or `lazy_by_id`](queries.md#chunking-and-streaming) to limit the number of rows in each request.
+- SurrealDB errors can contain query literals and conflicting values. Laravel reports the error category and any unique constraint name, with redacted query text. For a batch, the message includes the failing statement's position, counting from one. An explicit `THROW` keeps its original message. Keep sensitive data out of these messages.
+
+<a name="surrealdb-documents"></a>
+#### Storing documents
+
+The [books migration](#surrealdb-books) uses `table.json("details").nullable()` for information that varies from book to book. On SurrealDB this creates a flexible field. For example, you can store an object containing the number of pages and an array of formats, then read just the page count. Add this test to `tests/books.rs`.
+
+```rust
+#[laravel::test]
+async fn a_book_can_store_its_print_details(_app: Application) -> laravel::Result<()> {
+    use laravel::db;
+
+    let book = create!(Book { title: "The Night Sky" }).await?;
+    let id = db::RecordId::new("books", book.id);
+    let details = json!({ "pages": 240, "formats": ["paperback", "hardcover"] });
+
+    db::query!("UPDATE ONLY {id} MERGE {{ details: {details} }} RETURN AFTER")
+        .update()
+        .await?;
+
+    let pages = db::query!("SELECT VALUE details.pages FROM ONLY {id}")
+        .scalar::<i64>()
+        .await?;
+
+    assert_eq!(pages, Some(240));
+
+    Ok(())
+}
+```
+
+The doubled braces delimit a SurrealQL object. The single braces bind Rust values. When updating an optional field with `MERGE`, choose the value according to the change you want.
+
+| Change | What to put in the object |
+| --- | --- |
+| Keep the stored value | Omit the field |
+| Remove the field | Bind `None::<String>` to send `NONE` |
+| Store an explicit null | Bind `serde_json::Value::Null` to send `NULL` if the field's type allows it |
+
+To distinguish the last two cases when reading, select `details IS NONE AS missing` and `details IS NULL AS explicit_null`. Both values decode to `None` in an `Option`.
+
+<a name="surrealdb-relations"></a>
+#### Connecting records
+
+When two records are connected through a [relation table](https://surrealdb.com/docs/reference/query-language/statements/relate), the connection itself can have attributes. For example, a reader's review of a book can include a star rating. Once you have defined the [`reviews` relation table](schema.md#surrealdb-records) and created both records, call `db::relate` to save the review and return it.
+
+```rust
+use laravel::db::{self, RecordId, Row, values};
+
+async fn review(reader: i64, book: i64, stars: i32) -> laravel::Result<Row> {
+    let reader = RecordId::new("readers", reader);
+    let review = RecordId::new("reviews", format!("{reader}-{book}"));
+    let book = RecordId::new("books", book);
+
+    db::relate(&reader, &review, &book, values! { stars: stars }).await
+}
+```
+
+With a stable review ID, rating the same book again updates the existing review. The [example index](schema.md#surrealdb-records) also limits each pair to one review. To keep separate reviews, omit that unique index and use a new ID for each review. The first record is the edge's `in` field, and the last record is its `out` field. SurrealDB rejects a change of endpoints. Define the table with `ENFORCED` to require the records to exist.
+
+To manage these edges with `attach`, `sync`, and `detach`, [define a many-to-many relationship](model-relationships.md#surrealdb-edges). You can also call `relate` on a connection or transaction. To get the titles a reader has reviewed, start at the reader, follow the outgoing `reviews` edges, and select the title of each book.
+
+```rust
+let reader = RecordId::new("readers", reader_id);
+let titles = db::query!("SELECT ->reviews->books.title AS titles FROM ONLY {reader}")
+    .scalar::<serde_json::Value>()
+    .await?;
+```
+
+<a name="surrealdb-live-queries"></a>
+#### Listening for changes
+
+On WebSocket connections, call `live` with the number of changes Laravel may buffer for the consumer. Each subscription holds a dedicated writer connection. Leave room in the pool for other queries. To try this with the [catalog](#surrealdb-books), call `next_change` with an existing book's ID. Once the subscription is open, update the title from another connection. The function prints the action and title, then unsubscribes.
+
+```rust
+use laravel::db::{self, Connection, RecordId};
+use laravel::stream::TryStreamExt;
+
+pub async fn next_change(db: &Connection, id: i64) -> laravel::Result<()> {
+    let book = RecordId::new("books", id);
+    let mut changes = db::query!(db, "LIVE SELECT * FROM books WHERE id = {book}")
+        .live(32)
+        .await?;
+
+    if let Some(change) = changes.try_next().await? {
+        let title = change.row.try_get::<String>("title")?;
+        println!("{:?} {title}", change.action);
+    }
+
+    changes.close().await
+}
+```
+
+Await `close` to confirm cancellation. Dropping the stream schedules cleanup. The SDK has its own transport buffers. A disconnect, evaluation failure or full Laravel buffer ends delivery with a `db::LiveError`. Read the current records again before resuming. For work that must survive a disconnect, store the work in a durable queue.
+
+<a name="surrealdb-services"></a>
+#### Using Laravel services
+
+You can use the same SurrealDB connection for your models and Laravel's database stores. Run the [migrations](migrations.md#surrealdb-migrations) for the stores you use. Choose WebSocket or an embedded engine for services that open transactions, including queues and workflows.
+
+| Service | How it uses SurrealDB |
+| --- | --- |
+| [Queues and batches](queues.md) | Workers claim a job by its ID and attempt number. A worker whose reservation expired can't complete a newer attempt. |
+| [Cache](cache.md) | Counters check the previous value and expiration before writing. To acquire a lock from an open transaction, leave a second connection available or set `lock_connection`. |
+| [Sessions](session.md) and [feature flags](feature-flags.md) | Session cleanup rechecks expiration before deleting each batch. Concurrent feature checks share the first stored answer for a scope. |
+| [Workflows](workflows.md) | Workers check the current lease before saving a step or completing a run. |
+| [AI](ai.md) and [search](search.md) | Store [conversation history](ai.md#conversations) for each user. For [hybrid search](search.md#surrealdb-hybrid-search), combine text matches with a vector column whose dimensions match your embedding provider. |
+| [Validation](validation.md) and [tests](testing.md) | You can use database rules and assertions with scalar keys. Enable `database-surrealdb-mem` to refresh the database between tests. |
 
 <a name="defining-more-connections"></a>
 ### Defining more connections
@@ -128,11 +542,13 @@ To run a query on a named connection, see [Using multiple connections](#driver-n
 
 By default, each database connection stores timestamps, date-times, and times with microsecond precision (6 fractional digits of seconds), matching the maximum precision supported by PostgreSQL and MySQL. Before sending a time value to the database, Laravel truncates it to the connection's precision rather than letting the database round it, and the [schema builder's](schema.md#column-types) time columns use the same precision by default. That way, a row written at `laravel::now()` is never rounded forward into the future, so a query for records up to `laravel::now()` always finds it.
 
-To store whole seconds instead, or any other precision from `0` to `6`, set `DB_TIME_PRECISION` in your `.env` file:
+Set `DB_TIME_PRECISION` in your `.env` file to a value from `0` to `6` on the SQL drivers or `0` to `9` on SurrealDB. For example, use `0` to store whole seconds.
 
 ```ini
 DB_TIME_PRECISION=0
 ```
+
+On SurrealDB, you may set `DB_TIME_PRECISION=9` to keep nanoseconds. Use this setting when [paginating by cursor](pagination.md#cursor-pagination) over timestamps written with nanosecond precision. Truncating a cursor value to microseconds can skip records that fall between the original and truncated times.
 
 For additional connections, chain `time_precision` on `ConnectionConfig` in `src/config/database.rs`:
 
@@ -146,7 +562,7 @@ database.add_connection(
 When customizing a column with `.precision(n)` in a migration, give it at least the connection's precision. A column with less precision than its connection causes the database to round incoming values instead of truncating them, while a column with higher precision still only receives values truncated to the connection's precision.
 
 > [!NOTE]
-> If you change `DB_TIME_PRECISION` in an application that has already run migrations, write a new migration to update your existing time columns with `.precision(n).change()`.
+> On the SQL drivers, if you change `DB_TIME_PRECISION` in an application that has already run migrations, write a new migration to update your existing time columns with `.precision(n).change()`. On SurrealDB, the connection truncates values before binding them. Changing the setting affects future writes and leaves stored values alone.
 
 <a name="typed-options-and-session-policy"></a>
 ### Connection options and session initialization
@@ -206,7 +622,7 @@ fn database(env: &Env) -> Database {
 }
 ```
 
-The provider only runs when a connection opens, so a connection that has logged in keeps working after its password expires. The connection's `max_lifetime`, 30 minutes by default, still replaces connections as usual, and each replacement asks for a new password. The provider runs within the connection's `acquire_timeout`, and when it returns an error, acquiring the connection fails with that error. Each reader and writer host gets its own request, so a token that's signed for one host isn't used for another. Schema dumps and loads pass the provider's password to `pg_dump`, `psql`, `mysqldump`, and `mysql` as well. SQLite connections don't have a password and refuse a provider.
+The provider only runs when a connection opens. With an RDS IAM token, a connection that has logged in keeps working after its password expires. SurrealDB can also expire an active session. In that case, the next connection asks the provider for a fresh credential. The connection's `max_lifetime`, 30 minutes by default, still replaces connections as usual, and each replacement asks for a new password. The provider runs within the connection's `acquire_timeout`, and when it returns an error, acquiring the connection fails with that error. Each reader and writer host gets its own request, so a token that's signed for one host isn't used for another. Schema dumps and loads pass the provider's password to `pg_dump`, `psql`, `mysqldump`, and `mysql` as well. SQLite connections don't have a password and refuse a provider. Embedded SurrealDB connections and servers configured with `auth_level=none` also refuse a provider.
 
 For RDS and Aurora IAM authentication, sign tokens inside the provider (for example with `aws-sdk-rds`), leave the password out of `DATABASE_URL`, and require TLS:
 
@@ -223,7 +639,7 @@ DATABASE_URL=mysql://app@my-db.abc123.us-east-1.rds.amazonaws.com/app?ssl-mode=v
 <a name="raw-queries"></a>
 ## Running queries
 
-Once your connection is configured, you may run queries with the `db::query!` macro. Write your SQL as usual, and wrap any Rust variable in braces. The macro binds each one as a query parameter, so a variable can never inject SQL. This handler finds a user by the ID in the URL, and responds with a `404` when there's no such user:
+Once your connection is configured, you may run queries with the `db::query!` macro. Write the query in your database's language and wrap any Rust variable in braces. The macro binds each one as a query parameter, so a variable can never inject SQL. This handler finds a user by the ID in the URL, and responds with a `404` when there's no such user:
 
 ```rust
 use laravel::db;
@@ -241,7 +657,23 @@ pub async fn show(Params(id): Params<i64>) -> laravel::Result<String> {
 }
 ```
 
-The macro runs the query on your default connection. It doesn't check the SQL against your schema when you compile, so a misspelled column is an error when the query runs, not a compile error.
+The macro runs the query on your default connection. It doesn't check your schema when you compile. On the SQL drivers, a misspelled column causes an error when the query runs.
+
+On SurrealDB, the macro sends [SurrealQL](#surrealql). To write the same handler, bind a `RecordId` containing the table and key. A [model](models.md#primary-keys) builds this value for you.
+
+```rust
+use laravel::db;
+use laravel::prelude::*;
+
+pub async fn show(Params(id): Params<i64>) -> laravel::Result<String> {
+    let user = db::RecordId::new("users", id);
+
+    db::query!("SELECT VALUE name FROM ONLY {user}")
+        .scalar::<String>()
+        .await?
+        .or_abort(404)
+}
+```
 
 <a name="running-a-select-query"></a>
 ### Running a select query
@@ -307,6 +739,8 @@ let updated = db::query!("UPDATE users SET votes = 100 WHERE name = {name}")
 let deleted = db::query!("DELETE FROM users WHERE votes < 10").delete().await?;
 ```
 
+On SurrealDB, Laravel counts the records returned by the write. Use `UPDATE … RETURN AFTER` or `DELETE … RETURN BEFORE` when you need a count. `RETURN NONE` suppresses the result, so use `statement` when you don't need the count.
+
 To get the new row's ID back, see [Returning inserted IDs and rows](#typed-and-bulk-returning-writes). For statements that return nothing (like `DROP TABLE`), use `statement`:
 
 ```rust
@@ -359,7 +793,7 @@ An empty list returns an error without running the query, so check for one first
 <a name="bulk-row-expansion"></a>
 #### Inserting many rows
 
-To insert a collection in one statement, expand it with `{...users(name, email)}`. The expansion writes one parenthesized row per item, binding the fields you list:
+On the SQL drivers, you can insert a collection in one statement by expanding it with `{...users(name, email)}`. The expansion writes one parenthesized row per item, binding the fields you list:
 
 ```rust
 use laravel::db;
@@ -382,6 +816,19 @@ let count = inserted.rows_affected();
 ```
 
 Put the expansion directly after `VALUES`, without parentheses around it. Each field is a parameter, and PostgreSQL and MySQL allow 65,535 parameters in one query, while SQLite allows 32,766. Insert a larger collection in chunks.
+
+On SurrealDB, use the [query builder](queries.md#inserts) to insert an array of rows. Give each row the same fields. The driver needs the field names and rejects the SQL row expansion above.
+
+```rust
+use laravel::db::{self, values};
+
+db::table("books")
+    .insert([
+        values! { title: "The Night Sky" },
+        values! { title: "A Guide to the Moon" },
+    ])
+    .await?;
+```
 
 <a name="mapping-rows-to-structs"></a>
 ### Mapping rows to structs
@@ -466,7 +913,7 @@ impl Decode for UserTimeZone {
 <a name="typed-and-bulk-returning-writes"></a>
 ### Returning inserted IDs and rows
 
-To retrieve the ID of a newly inserted row, call `insert_returning_id`. Include a `RETURNING id` clause on PostgreSQL and SQLite; on MySQL and MariaDB, omit the clause and Laravel automatically reads the auto-increment ID:
+To retrieve the integer ID of a newly inserted row, call `insert_returning_id`. Include `RETURNING id` on PostgreSQL and SQLite or `RETURN VALUE id` on SurrealDB. On MySQL and MariaDB, omit the clause and Laravel automatically reads the auto-increment ID.
 
 ```rust
 use laravel::db;
@@ -513,7 +960,7 @@ if let Some(row) = db::query!(
 }
 ```
 
-PostgreSQL and SQLite support `RETURNING` on `INSERT`, `UPDATE`, and `DELETE`, MariaDB supports it on `INSERT` and `DELETE`, and MySQL does not support `RETURNING`.
+PostgreSQL and SQLite support `RETURNING` on `INSERT`, `UPDATE`, and `DELETE`, MariaDB supports it on `INSERT` and `DELETE`, and MySQL does not support `RETURNING`. On SurrealDB, use [`RETURN AFTER` or `RETURN BEFORE`](#surrealql).
 
 <a name="json-collections-and-identifiers"></a>
 ### JSON columns
@@ -546,7 +993,7 @@ let row = db::query!("SELECT preferences FROM users WHERE id = {id}")
 let preferences: Preferences = row.try_get("preferences")?;
 ```
 
-A `Vec` or other collection captured as `{roles}` binds as a single JSON value, while `{...roles}` spreads it into one parameter per item. PostgreSQL and MySQL store JSON in native JSON columns, and SQLite stores it as text.
+A `Vec` or other collection captured as `{roles}` binds as a single JSON value, while `{...roles}` spreads it into one parameter per item. PostgreSQL and MySQL store JSON in native JSON columns, and SQLite stores it as text. On SurrealDB, you can [query nested fields](#surrealdb-documents) directly. Pass `db::RecordId` for a link or `Vec<db::RecordId>` for a list of links to preserve their native types.
 
 <a name="enums-and-ip-addresses"></a>
 ### Enums, UUIDs, and IP addresses
@@ -593,7 +1040,7 @@ db::query!("UPDATE orders SET payment_method = {method} WHERE id = {id}")
     .await?;
 ```
 
-For UUIDs and ULIDs, use `laravel::str::Uuid` and `laravel::str::Ulid`. A `Uuid` binds as a native UUID on PostgreSQL and as text on other databases, and a `Ulid` always binds as text. `IpAddr` binds as text too, so store it in a text column, as the schema builder's `ip_address` column does:
+For UUIDs and ULIDs, use `laravel::str::Uuid` and `laravel::str::Ulid`. A `Uuid` binds as a native UUID on PostgreSQL and SurrealDB and as text on MySQL, MariaDB, and SQLite, and a `Ulid` always binds as text. `IpAddr` binds as text too, so store it in a text column, as the schema builder's `ip_address` column does:
 
 ```rust
 use std::net::IpAddr;
@@ -639,14 +1086,14 @@ let order = db::query!("SELECT ships_on, paid_at FROM orders WHERE id = {id}")
 let paid_at: Option<Timestamp> = order.try_get("paid_at")?;
 ```
 
-| Rust type | What it holds | PostgreSQL | MySQL | SQLite |
-| --- | --- | --- | --- | --- |
-| `time::civil::Date` | A calendar date | `DATE` | `DATE` | Text |
-| `time::civil::Time` | A time of day | `TIME` | `TIME` | Text |
-| `time::civil::DateTime` | A date and time, without a timezone | `TIMESTAMP` | `DATETIME` | Text |
-| `time::Timestamp` | An instant | `TIMESTAMPTZ` or `TIMESTAMP` | `TIMESTAMP` or `DATETIME` | Text |
+| Rust type | What it holds | PostgreSQL | MySQL | SQLite | SurrealDB |
+| --- | --- | --- | --- | --- | --- |
+| `time::civil::Date` | A calendar date | `DATE` | `DATE` | Text | `date` |
+| `time::civil::Time` | A time of day | `TIME` | `TIME` | Text | `time` |
+| `time::civil::DateTime` | A date and time, without a timezone | `TIMESTAMP` | `DATETIME` | Text | `timestamp` |
+| `time::Timestamp` | An instant | `TIMESTAMPTZ` or `TIMESTAMP` | `TIMESTAMP` or `DATETIME` | Text | `datetime` |
 
-Laravel stores times in UTC, so a `Timestamp` field reads the schema builder's `timestamps()` columns on every database, even though some of those columns have no timezone.
+Laravel stores times in UTC, so a `Timestamp` field reads the schema builder's `timestamps()` columns on every database, even though some of those columns have no timezone. On SurrealDB, `timestamp` holds a civil date and time and `datetime` holds an instant. See [time precision](#time-precision) when binding subsecond values.
 
 <a name="decimals"></a>
 ### Decimals
@@ -677,7 +1124,7 @@ let total: Decimal = order.try_get("total")?;
 
 `Decimal` supports standard arithmetic (`+`, `-`, `*`, `/`), comparisons, and rounding helpers like `.round(2)` and `.with_scale(2)`. Borrow operands like `&subtotal + &tax` when you want to reuse them afterward.
 
-`Decimal` maps to `NUMERIC` on PostgreSQL, `DECIMAL` on MySQL, and `NUMERIC` or text on SQLite. Parse decimals from strings rather than floats so they preserve every digit. Because SQLite has no native exact decimal type and stores fractional `NUMERIC` values as floating-point numbers (roughly 15 digits of precision), store higher-precision decimals in a text column on SQLite.
+`Decimal` maps to `NUMERIC` on PostgreSQL, `DECIMAL` on MySQL, `NUMERIC` or text on SQLite, and `decimal` on SurrealDB. Parse decimals from strings rather than floats so they preserve every digit. Because SQLite has no native exact decimal type and stores fractional `NUMERIC` values as floating-point numbers (roughly 15 digits of precision), store higher-precision decimals in a text column on SQLite.
 
 <a name="scalars-streaming-and-multiple-results"></a>
 ### Streaming results
@@ -695,6 +1142,8 @@ db::query!("SELECT email FROM subscribers").each(async |row| {
     Ok(())
 }).await?;
 ```
+
+With SurrealDB 4.1.2, the embedded engines can stream rows as they are read. Over WebSocket and HTTP, the SDK buffers the result before `each` or `cursor` yields the first row. Use [`chunk_by_id` or `lazy_by_id`](queries.md#chunking-and-streaming) to bound each request.
 
 `each` keeps a connection from the pool until it finishes, so keep slow work out of the closure. The closure can't change variables outside it. To collect rows, keep a running total, or stop early, use `cursor`, which returns a stream of rows:
 
@@ -737,7 +1186,7 @@ while let Some(subscriber) = cursor.try_next().await? {
 <a name="metadata-errors-and-escaping"></a>
 ### Handling errors
 
-Query failures return standard `laravel::Error` values, so propagating them with `?` from a handler produces a `500` response. Each error message includes the database error, connection name, driver, and SQL query (for example, `no such table: subscribers (Connection: primary, Driver: SQLite, SQL: INSERT INTO subscribers (email) VALUES (?))`). Bound values are omitted from the message, and the error tracks the call site that built the query. To handle specific constraint failures, like a duplicate email address, inspect the error with `db::is_unique_violation`:
+Query failures return standard `laravel::Error` values, so propagating them with `?` from a handler produces a `500` response. On the SQL drivers, each error message includes the database error, connection name, driver, and SQL query (for example, `no such table: subscribers (Connection: primary, Driver: SQLite, SQL: INSERT INTO subscribers (email) VALUES (?))`). Bound values are omitted from the message, and the error tracks the call site that built the query. To handle specific constraint failures, like a duplicate email address, inspect the error with `db::is_unique_violation`:
 
 ```rust
 use laravel::db;
@@ -765,7 +1214,7 @@ pub async fn subscribe(
 }
 ```
 
-Laravel provides helpers to classify common database errors across PostgreSQL, MySQL, MariaDB, and SQLite:
+Laravel provides helpers to classify common database errors across PostgreSQL, MySQL, MariaDB, SQLite, and SurrealDB.
 
 | Helper | Matches |
 | --- | --- |
@@ -774,9 +1223,13 @@ Laravel provides helpers to classify common database errors across PostgreSQL, M
 | `db::is_check_violation(&error)` | `CHECK` constraint violation |
 | `db::is_lost_connection(&error)` | Dropped connection, server restart, or failed-over read-only primary |
 
-If Laravel loses the connection while running a query, it reconnects and tries the query once more. This applies to both reads and writes, except for cursors and queries inside a transaction.
+On SurrealDB, Laravel [redacts the query](#surrealql). An explicit `THROW` keeps its original message. Duplicate record IDs and unique index conflicts count as unique violations. A failed `ASSERT` counts as a check violation and `ON DELETE REJECT` counts as a foreign key violation. A required field that rejects `NONE` or `NULL` can report `db::ErrorKind::NotNullViolation`. Where SurrealDB 4.1 doesn't identify a specific constraint, Laravel recognizes the corresponding engine messages. Ambiguous errors keep `db::ErrorKind::Other`.
+
+On the SQL drivers, if Laravel loses the connection while running a query, it reconnects and tries the query once more. This applies to both reads and writes, except for cursors and queries inside a transaction.
 
 If the database commits a write before the connection drops, the retry can apply it twice. For example, to prevent duplicate orders, give each order a unique reference and enforce it with a unique index.
+
+Laravel never replays a SurrealQL query after a lost connection. A query that returns rows may already have written to the database.
 
 <a name="transactions"></a>
 ## Transactions
@@ -827,7 +1280,7 @@ To run a transaction on another connection, call `transaction` on that connectio
 
 Inside the closure, every query on the transaction's connection joins the transaction, even queries that don't go through `tx`. A helper function can run a plain `db::query!` or a model query and still see uncommitted rows, and its writes roll back with yours. The database session, cache, and queue stores, the `unique` and `exists` [validation rules](validation.md#database-records), and awaited listeners all participate in the active transaction.
 
-Calling `db::transaction` inside another transaction's closure creates a savepoint. When the inner closure fails, only its writes roll back, and the outer transaction carries on. A function may wrap its own writes in `db::transaction`, and it works the same whether or not you call it inside your transaction.
+On the SQL drivers, calling `db::transaction` inside another transaction's closure creates a savepoint. When the inner closure fails, only its writes roll back, and the outer transaction carries on. A function may wrap its own writes in `db::transaction`, and it works the same whether or not you call it inside your transaction. [SurrealDB](#surrealql) has no savepoints. Use the current transaction for nested work on that connection.
 
 To check whether a transaction is open on the default connection, call `db::in_transaction()`. To check another connection, call `in_transaction()` on that connection.
 
@@ -857,6 +1310,8 @@ db::transaction_with_attempts(3, async |tx| {
 })
 .await?;
 ```
+
+On SurrealDB, `transaction_with_attempts` retries a confirmed write conflict. A lost reply during commit leaves the outcome unknown, so Laravel returns the error without replaying the transaction. See [Running SurrealQL](#surrealql) for an example.
 
 Each attempt runs a fresh copy of the closure, so the closure must be `Clone`. It may borrow your variables, but not change them. Other errors (like a constraint violation) don't retry. Keep side effects that can't run twice, including sending an email, out of the closure, and register them as [after-commit work](#after-commit-work-from-business-logic) instead.
 
@@ -937,7 +1392,7 @@ if let Some(outcome) = observer.outcome() {
 <a name="managing-a-transaction-yourself"></a>
 ### Managing a transaction yourself
 
-`db::transaction` commits and rolls back for you, and it's the right choice for most code. When you need to decide yourself when to commit or roll back, call `db::begin`, or `begin` on a connection. Calling `begin` on a transaction creates a savepoint:
+`db::transaction` commits and rolls back for you, and it's the right choice for most code. When you need to decide yourself when to commit or roll back, call `db::begin`, or `begin` on a connection. On the SQL drivers, calling `begin` on a transaction creates a savepoint. SurrealDB rejects a nested `begin` and leaves the outer transaction open.
 
 ```rust
 use laravel::db;
@@ -980,7 +1435,7 @@ let totals = db::query!(
 .await?;
 ```
 
-`db::default_connection()` returns the default connection. Connection handles are cheap to clone and do not open a pool until the first query runs. Because Laravel does not translate raw SQL across database engines, you can match on `connection.driver()` when writing database-specific SQL:
+`db::default_connection()` returns the default connection. Connection handles are cheap to clone and do not open a pool until the first query runs. Because Laravel does not translate raw SQL across database engines, you can match on `connection.driver()` when writing database-specific SQL. If you enable SurrealDB, include its dialect in the match. For example, you can ask the connection itself for the server version on SurrealDB.
 
 ```rust
 use laravel::db::{self, Driver};
@@ -988,6 +1443,7 @@ use laravel::db::{self, Driver};
 let connection = db::default_connection()?;
 
 let version = match connection.driver() {
+    Driver::SurrealDb => Some(connection.server_version().await?),
     Driver::Postgres => db::query!(connection, "SELECT version()")
         .scalar::<String>()
         .await?,
@@ -1106,7 +1562,9 @@ database.add_connection(
 
 When you configure the default connection in code and call `apply_env`, each of these variables that's set replaces the setting it names, and the connection keeps the settings whose variables aren't set.
 
-Laravel routes each query by the method that runs it. `select`, `select_one`, `scalar`, and cursors read from a replica. Writes, the returning methods, and every query in a transaction use the writer: `DB_WRITE_URL` when it's set, and `DATABASE_URL` otherwise. Raw queries, the query builder, and models all follow these rules.
+Laravel normally routes each query by the method that runs it. `select`, `select_one`, `scalar`, and cursors read from a replica. Writes, the returning methods, and every query in a transaction use the writer: `DB_WRITE_URL` when it's set, and `DATABASE_URL` otherwise. Raw queries, the query builder, and models all follow these rules.
+
+A SurrealQL query can return rows and still write to the database. Laravel sends possible writes to the writer, including queries that call a user-defined function or advance a sequence. For example, the [book update](#surrealql) uses `scalar` to read the new count, but it runs on the writer even outside a transaction.
 
 Replicas can lag briefly behind the writer. So once a request, queued job, or console command writes to the connection, subsequent reads use the writer for the remainder of that request, job, or command, and it always reads its own writes. If you'd rather keep those reads on the replicas, set `DB_STICKY` to `false`, or call `.sticky(false)` on a connection you configure in code. To force a single query onto the writer (for example, reading a row written by another request), call `use_write_connection`:
 
@@ -1184,4 +1642,4 @@ The listener receives a `QueryInfo` for every successful query across all connec
 <a name="testing"></a>
 ## Testing
 
-Tests that touch the database need tables to query and a clean slate each time. New applications call [`refresh_database`](testing.md#refreshing-the-database) in `src/testing.rs` so each test starts from your migrations and rolls back when it ends. For a complete overview of database assertions, seeding, and refreshing the database in tests, see [testing the database](testing.md#testing-the-database).
+Tests that touch the database need tables to query and a clean slate each time. New applications call [`refresh_database`](testing.md#refreshing-the-database) in `src/testing.rs` so each test starts from your migrations. On the SQL drivers, the test rolls back when it ends. On [SurrealDB](#surrealdb-books), Laravel discards the isolated in-memory store, so you can test real commits. For a complete overview of database assertions, seeding, and refreshing the database in tests, see [testing the database](testing.md#testing-the-database).

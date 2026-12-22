@@ -50,7 +50,7 @@ pub use self::factory::Factories;
 pub use self::factory::{__for_morph, Children, MorphShared, ParentQuery, Scope, Shared};
 pub use self::factory::{ChildrenQuery, Factory, ForMorph, ForParent, IntoChildren, IntoModels, Many};
 pub use self::faker::{FakeInteger, Faker, Unique};
-pub use self::join_row::{IntoJoinValue, JoinRow, JoinValues, Joined, JoinedQuery};
+pub use self::join_row::{IntoJoinValue, JoinRow, JoinValues, Joined, JoinedQuery, joined};
 #[doc(hidden)]
 pub use self::join_row::{JoinColumn, JoinItem};
 pub use self::lifecycle::{Change, Changes, Created, Deleted, Draft, Hooks, Updated, without_events};
@@ -98,7 +98,6 @@ pub use self::write::{
 pub use self::write::{Columns, Fill, FillValue, FindOrCreate, FoundOrCreated, UpdateValue};
 #[doc(hidden)]
 pub use self::write::{FillRef, FillTarget};
-pub use crate::__model_joined as joined;
 
 #[doc(hidden)]
 pub use serde as __serde;
@@ -318,6 +317,15 @@ impl ModelKey for uuid::Uuid {
 impl ModelKey for crate::str::Ulid {
     fn source() -> KeySource<Self> {
         KeySource::Generated(crate::str::ulid())
+    }
+}
+
+#[cfg(feature = "database-surrealdb")]
+impl ModelKey for crate::db::RecordId {
+    const AGGREGATES: bool = false;
+
+    fn source() -> KeySource<Self> {
+        KeySource::Input
     }
 }
 

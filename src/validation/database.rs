@@ -142,7 +142,7 @@ impl Unique {
     #[must_use]
     pub fn ignore<'a>(mut self, id: impl Into<db::Value<'a>>) -> Self {
         let id = id.into().into_owned();
-        self.ignore = (!is_null(&id)).then_some(Ignore::Id(id));
+        self.ignore = (!id.is_null()).then_some(Ignore::Id(id));
         self
     }
 
@@ -375,15 +375,15 @@ impl Lookup {
             None => db::default_connection()?,
         };
         let driver = connection.driver();
-        if !holds(driver, &value) {
+        if !holds(driver, &self.column, &value) {
             return Ok(false);
         }
         let skipped = ignored.and_then(|(column, ignored)| match ignored {
             Ignored::Text(id) => {
                 let id = db::Value::Text(Some(id.into()));
-                holds(driver, &id).then(|| text(driver, column).is_distinct_from(id))
+                holds(driver, column, &id).then(|| text(driver, column).is_distinct_from(id))
             }
-            Ignored::Value(id) => holds(driver, &id).then(|| col(column).is_distinct_from(id)),
+            Ignored::Value(id) => holds(driver, column, &id).then(|| col(column).is_distinct_from(id)),
             Ignored::Key(key) => Some(col(column).is_distinct_from(key)),
         });
 
@@ -404,6 +404,14 @@ impl Lookup {
 
 /// A column cast to text, so an ID from the request matches integer, UUID, and text keys.
 fn text(driver: Driver, column: &str) -> Expr {
+    if driver.is_surrealdb() {
+        let key = if column == "id" {
+            "record::id(id)".to_owned()
+        } else {
+            quote(driver, column)
+        };
+        return db::expr(db::raw!(AssertSqlSafe(format!("<string>{key}"))));
+    }
     let text = match driver {
         Driver::MySql | Driver::MariaDb => "char",
         _ => "text",
@@ -418,36 +426,19 @@ fn text(driver: Driver, column: &str) -> Expr {
 /// Whether the driver can bind the value. One it can't, such as an unsigned integer above
 /// `i64::MAX` on PostgreSQL, isn't in any column, so the lookup skips the query instead of failing,
 /// and an ignored ID it can't bind skips no row.
-fn holds(driver: Driver, value: &db::Value<'_>) -> bool {
+fn holds(driver: Driver, column: &str, value: &db::Value<'_>) -> bool {
+    // SurrealDB stores unsigned integers in fields, but integer record keys are signed...
+    if driver.is_surrealdb()
+        && column == "id"
+        && let db::Value::UnsignedInteger(Some(key)) = value
+    {
+        return i64::try_from(*key).is_ok();
+    }
     match (value, driver) {
         (db::Value::UnsignedInteger(Some(value)), Driver::Postgres | Driver::Sqlite) => i64::try_from(*value).is_ok(),
         (db::Value::Text(Some(text)), Driver::Postgres) => !text.contains('\0'),
         _ => true,
     }
-}
-
-fn is_null(value: &db::Value<'_>) -> bool {
-    matches!(
-        value,
-        db::Value::Boolean(None)
-            | db::Value::SmallInteger(None)
-            | db::Value::Integer(None)
-            | db::Value::BigInteger(None)
-            | db::Value::UnsignedInteger(None)
-            | db::Value::Real(None)
-            | db::Value::Double(None)
-            | db::Value::Text(None)
-            | db::Value::Binary(None)
-            | db::Value::Date(None)
-            | db::Value::Time(None)
-            | db::Value::DateTime(None)
-            | db::Value::Timestamp(None)
-            | db::Value::Decimal(None)
-            | db::Value::Json(None)
-            | db::Value::Uuid(None)
-            | db::Value::Ulid(None)
-            | db::Value::Vector(None)
-    )
 }
 
 fn id_text(id: &Value) -> crate::Result<String> {

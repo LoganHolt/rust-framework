@@ -229,10 +229,23 @@ impl __Registration {
 
     /// The searchable model whose struct or index is named `name`. The index's name may include
     /// the configured prefix, as the commands print it, or leave it out.
-    pub(crate) fn named(name: &str) -> Option<&'static Self> {
-        inventory::iter::<Self>.into_iter().find(|registration| {
+    ///
+    /// # Errors
+    ///
+    /// Fails when the name matches more than one model.
+    pub(crate) fn named(name: &str) -> Result<Option<&'static Self>> {
+        let mut matches = Self::all().filter(|registration| {
             registration.model == name || registration.index == name || registration.index_of().name == name
-        })
+        });
+        let registration = matches.next();
+
+        if matches.next().is_some() {
+            return Err(crate::error::fail(format!(
+                "more than one searchable model matches `{name}`. Pass a unique model or index name"
+            )));
+        }
+
+        Ok(registration)
     }
 
     pub(crate) const fn model(&self) -> &'static str {

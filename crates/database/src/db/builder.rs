@@ -1,11 +1,16 @@
 //! Queries you build clause by clause, which compile to an [`Query`](crate::db::Query) for
 //! the connection's driver.
 
-mod compile;
+pub(super) mod compile;
 mod execute;
 mod expr;
 mod internals;
+mod maintenance;
 mod model;
+#[cfg(feature = "database-surrealdb")]
+mod relate;
+#[cfg(feature = "database-surrealdb")]
+pub use relate::relate;
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -716,8 +721,9 @@ impl<M> Builder<M> {
     ///
     /// The similarity is 1 minus the [cosine distance](Expr::cosine_distance), so a similarity of
     /// 1 means the vectors point in the same direction. The query runs on PostgreSQL with the
-    /// pgvector extension and on MariaDB 11.7 or later. `embedding` must have as many dimensions as
-    /// the column. If it doesn't, PostgreSQL fails the query and MariaDB returns no rows.
+    /// pgvector extension, MariaDB 11.7 or later, and SurrealDB. `embedding` must have as many
+    /// dimensions as the column. If it doesn't, PostgreSQL and SurrealDB fail the query and
+    /// MariaDB returns no rows.
     ///
     /// ```
     /// use laravel::db;
@@ -828,3 +834,5 @@ macro_rules! __db_values {
         $crate::db::Values::new() $(.set($crate::__db_values!(@key $key), $value))*
     };
 }
+
+pub use __db_values as values;

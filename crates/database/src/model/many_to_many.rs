@@ -12,7 +12,7 @@ use super::join_row::{JoinItem, JoinRow, JoinValues, Joined, JoinedQuery};
 use super::relation::{AnyRelation, JoinMorph, JoinTable};
 use super::{__create_many, CreateBuilder, CreateMany, IntoCreate, Model, Timestamps};
 use crate::Result;
-use crate::db::{Builder, Condition, Source, Values, col};
+use crate::db::{Builder, Condition, Values, col};
 use crate::error::ErrorInternals as _;
 use crate::str::Str;
 
@@ -190,6 +190,12 @@ impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
         rows: Vec<(N::Key, Option<Values>)>,
         location: &'static Location<'static>,
     ) -> impl Future<Output = Result<()>> + Send + use<P, N, J> {
+        let overrides_key = |values: &Values| ["id", "in", "out"].iter().any(|key| values.get(key).is_some());
+        let invalid = self.table.endpoints.is_some()
+            && (overrides_key(&self.join_values)
+                || rows
+                    .iter()
+                    .any(|(_, values)| values.as_ref().is_some_and(overrides_key)));
         let mut rows: Vec<Values> = rows
             .into_iter()
             .map(|(key, values)| self.row(key, values.as_ref()))
@@ -198,6 +204,9 @@ impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
         let missing = self.missing(&rows, location);
         let table = self.table(location);
         async move {
+            if invalid {
+                return Err(crate::error::fail("edge attributes can't set `id`, `in` or `out`").at(location));
+            }
             if let Some(error) = missing {
                 return Err(error);
             }
@@ -495,7 +504,7 @@ impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
             morph,
             ..
         } = self.table;
-        let mut query = Builder::new(self.query.on.clone(), Source::from(*table))
+        let mut query = Builder::new(self.query.on.clone(), self.table.source())
             .called_at(location)
             .filter(col(format!("{table}.{parent_column}")).eq(self.parent.clone()));
         if let Some(JoinMorph { column, name }) = morph {

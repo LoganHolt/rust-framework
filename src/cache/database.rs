@@ -8,7 +8,7 @@ use jiff::Timestamp;
 use super::{Store, add_to_integer};
 use crate::config::cache::DatabaseStore as DatabaseStoreConfig;
 use crate::container::{Container, ContainerInternals as _};
-use crate::db::{Builder, Connection, DatabaseManager, Driver, Values, col, values};
+use crate::db::{Builder, BuilderInternals as _, Connection, DatabaseManager, Driver, Values, col, values};
 use crate::error::Result;
 
 pub(super) struct DatabaseStore {
@@ -74,6 +74,14 @@ impl DatabaseStore {
             .lock_connection
             .as_ref()
             .map_or_else(|| self.connection(), |name| self.database.connection(name))?;
+        if connection.driver().is_surrealdb()
+            && connection.configuration().max_connections == 1
+            && connection.in_transaction()
+        {
+            return Err(crate::error::fail(
+                "the transaction holds the only SurrealDB connection. Set `lock_connection` to a separate database connection or increase `max_connections`",
+            ));
+        }
         Ok(match connection.driver() {
             Driver::Sqlite => connection,
             _ => connection.outside_transaction(),
@@ -144,6 +152,13 @@ impl DatabaseStore {
     /// the table for long. Each batch deletes the keys it found only if they're still expired.
     async fn prune_expired(&self) -> Result<()> {
         for table in [self.values()?, self.locks()?] {
+            if table.driver()?.is_surrealdb() {
+                table
+                    .filter(col("expiration").le(now()))
+                    .delete_in_batches(128, Duration::from_secs(30))
+                    .await?;
+                continue;
+            }
             loop {
                 let expired = table.clone().filter(col("expiration").le(now()));
                 let keys: Vec<String> = expired.clone().limit(PRUNE_BATCH).pluck("key").await?;
@@ -203,16 +218,20 @@ impl Store for DatabaseStore {
     }
 
     async fn increment(&self, key: &str, by: i64) -> Result<Option<i64>> {
-        let values = self.values()?.filter(col("key").eq(key));
+        let connection = self.connection()?;
+        let values = connection.table(self.table.as_str()).filter(col("key").eq(key));
+        let surreal = connection.driver().is_surrealdb();
+        let mut retries = 0;
         loop {
             // A locking read sees the latest committed value inside a transaction, where a snapshot read...
             // would keep returning the value the update below no longer matches...
-            let row = values
-                .clone()
-                .select(["value", "expiration"])
-                .lock_for_update()
-                .first::<(String, Timestamp)>()
-                .await?;
+            let read = values.clone().select(["value", "expiration"]);
+            let read = if surreal {
+                read.use_write_connection()
+            } else {
+                read.lock_for_update()
+            };
+            let row = read.first::<(String, Timestamp)>().await?;
             let Some((current, expires)) = row else {
                 return Ok(None);
             };
@@ -225,13 +244,23 @@ impl Store for DatabaseStore {
                 return Ok(Some(value));
             }
 
-            let updated = values
-                .clone()
-                .filter(col("value").eq(current))
-                .update(values! { value: value.to_string() })
-                .await?;
-            if updated > 0 {
+            let mut change = values.clone().filter(col("value").eq(current));
+            if surreal {
+                // SurrealDB reads a snapshot, so the update checks the value and expiration again...
+                change = change.filter(col("expiration").eq(expires) & col("expiration").gt(now()));
+            }
+            if change.update(values! { value: value.to_string() }).await? > 0 {
                 return Ok(Some(value));
+            }
+            if surreal {
+                if expires <= now() {
+                    return Ok(None);
+                }
+                retries += 1;
+                // Another read in the same transaction would see the same snapshot...
+                if retries >= 64 || connection.in_transaction() {
+                    return Err(crate::error::fail("the cache counter changed while incrementing it"));
+                }
             }
         }
     }

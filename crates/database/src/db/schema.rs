@@ -26,6 +26,8 @@ mod blueprint;
 mod compile;
 mod inspect;
 mod sqlite;
+#[cfg(feature = "database-surrealdb")]
+mod surreal;
 
 use std::fmt;
 use std::panic::Location;
@@ -40,7 +42,7 @@ use crate::error::ErrorInternals as _;
 
 pub use self::blueprint::{
     Blueprint, ColumnDefinition, DropColumns, ForeignColumns, ForeignKeyDefinition, IndexDefinition, IntoColumns,
-    IntoIndexName, Lock, ReferentialAction, Timestamps,
+    IntoIndexName, Lock, ReferenceAction, ReferentialAction, Timestamps,
 };
 pub use self::inspect::{Column, ForeignKey, Index, Table, TypeKind, UserType, View};
 
@@ -251,6 +253,10 @@ impl<'a> Schema<'a> {
         };
         let joined = connection.joined(None)?.is_some();
         match connection.driver() {
+            Driver::SurrealDb => {
+                let _ = (joined, callback);
+                Err(crate::error::fail("SurrealDB cannot suspend record reference checks"))
+            }
             #[cfg(feature = "database-postgres")]
             Driver::Postgres if !joined => {
                 let mut tx = connection.begin().await?;
@@ -301,9 +307,17 @@ impl<'a> Schema<'a> {
 pub(crate) enum Operation {
     Create(Blueprint),
     Alter(Blueprint),
-    Drop { table: TableName, if_exists: bool },
-    Rename { from: TableName, to: TableName },
+    Drop {
+        table: TableName,
+        if_exists: bool,
+    },
+    Rename {
+        from: TableName,
+        to: TableName,
+    },
     VectorExtension,
+    #[cfg(feature = "database-surrealdb")]
+    Surreal(surreal::Definition),
 }
 
 /// A schema change that a [`Schema`] method returns.
@@ -366,6 +380,8 @@ impl Change<'_> {
             .into_iter()
             .map(|step| match step {
                 Step::Sql(sql) => Ok(sql),
+                #[cfg(feature = "database-surrealdb")]
+                Step::SurrealIndex { sql, .. } => Ok(sql),
                 Step::Sqlite(_) => Err(crate::error::fail(
                     "SQLite makes this change from the table's current definition, so it has no SQL until it runs",
                 )
@@ -388,6 +404,10 @@ impl<'a> IntoFuture for Change<'a> {
         Box::pin(async move {
             let steps = compile::plan(on.driver(), &operation).map_err(|error| error.at(location))?;
             match on {
+                #[cfg(feature = "database-surrealdb")]
+                On::Connection(connection) if connection.driver().is_surrealdb() && !connection.in_transaction() => {
+                    surreal::run(connection, location, steps).await
+                }
                 On::Connection(connection) if connection.driver() == Driver::Sqlite => {
                     transaction(connection, async |tx| sqlite_steps(tx, location, steps).await)
                         .await
@@ -395,6 +415,14 @@ impl<'a> IntoFuture for Change<'a> {
                 }
                 On::Transaction(tx) if tx.driver() == Driver::Sqlite => sqlite_steps(tx, location, steps).await,
                 mut on => {
+                    // An online index starts building only after the commit...
+                    #[cfg(feature = "database-surrealdb")]
+                    if steps.iter().any(|step| matches!(step, Step::SurrealIndex { .. })) {
+                        return Err(crate::error::fail(
+                            "build an online SurrealDB index on a connection outside a transaction",
+                        )
+                        .at(location));
+                    }
                     for step in steps {
                         let Step::Sql(sql) = step else {
                             unreachable!("only SQLite plans steps that read the table's definition");
@@ -425,6 +453,11 @@ pub(super) async fn transaction<T>(
 
 /// Whether a transaction without foreign key checks checks every reference before it commits.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(any(
+    feature = "database-sqlite",
+    feature = "database-postgres",
+    feature = "database-mysql"
+))]
 enum Verify {
     References,
     Nothing,
@@ -453,6 +486,11 @@ async fn without_checks<T>(
 /// Run `callback` in a savepoint of the transaction open on `connection`, with the checks off
 /// between the `(off, on)` statements, which change only the transaction's connection. Turning
 /// PostgreSQL's checks back on checks the references the callback deferred.
+#[cfg(any(
+    feature = "database-sqlite",
+    feature = "database-postgres",
+    feature = "database-mysql"
+))]
 async fn in_transaction<T>(
     connection: &Connection,
     (off, on): (&'static str, &'static str),
@@ -476,6 +514,11 @@ async fn in_transaction<T>(
 }
 
 /// Run `callback` in `tx`, then commit, or roll back after an error.
+#[cfg(any(
+    feature = "database-sqlite",
+    feature = "database-postgres",
+    feature = "database-mysql"
+))]
 async fn finish<T>(
     mut tx: Transaction<'static>,
     verify: Verify,
@@ -493,6 +536,11 @@ async fn finish<T>(
 
 /// Fail when a row references a row that doesn't exist, which SQLite doesn't check while
 /// enforcement is off.
+#[cfg(any(
+    feature = "database-sqlite",
+    feature = "database-postgres",
+    feature = "database-mysql"
+))]
 async fn check_foreign_keys(tx: &mut Transaction<'_>) -> Result<()> {
     let violations = tx.query("pragma foreign_key_check").select().await?;
     let Some(violation) = violations.first() else {
@@ -524,6 +572,8 @@ async fn sqlite_steps(
                 tx.query(sql).at(location).statement().await?;
             }
             Step::Sqlite(task) => sqlite::run(tx, location, task).await?,
+            #[cfg(feature = "database-surrealdb")]
+            Step::SurrealIndex { .. } => unreachable!("SQLite never plans SurrealDB index builds"),
         }
     }
 

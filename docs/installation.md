@@ -114,6 +114,8 @@ DATABASE_URL=sqlite://storage/app/database.sqlite?mode=rwc
 
 The `?mode=rwc` option tells SQLite to create the file the first time your application connects. Your application's [migrations](migrations.md) work on every supported database.
 
+To use [SurrealDB](database.md#surrealdb), enable `database-surrealdb` for a server connection or choose an embedded engine. The [catalog example](database.md#surrealdb-books) walks through a migration, a model and an isolated test. If you run both servers locally, give SurrealDB a different port from `laravel dev`.
+
 <a name="running-the-application"></a>
 ### Running the application
 

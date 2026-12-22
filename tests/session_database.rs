@@ -176,6 +176,20 @@ async fn application(connection: ConnectionConfig, lottery: Lottery) -> laravel:
         .create();
 
     let connection = sessions(&app).await?;
+    if connection.driver().is_surrealdb() {
+        connection
+            .schema()
+            .create(TABLE, |table| {
+                table.string("id").primary();
+                table.foreign_id("user_id").nullable().index();
+                table.string("ip_address").length(45).nullable();
+                table.text("user_agent").nullable();
+                table.long_text("payload");
+                table.timestamp("last_activity").index();
+            })
+            .await?;
+        return Ok(app);
+    }
     connection
         .query(db::AssertSqlSafe(format!("DROP TABLE IF EXISTS {TABLE}")))
         .statement()
@@ -219,6 +233,7 @@ async fn rows(app: &Application) -> laravel::Result<Vec<(String, laravel::time::
 async fn identity(app: &Application, id: &str) -> laravel::Result<(Option<i64>, Option<String>, Option<String>)> {
     let connection = sessions(app).await?;
     let placeholder = match connection.driver() {
+        db::Driver::SurrealDb => "type::record('laravel_sessions', $_p1)",
         db::Driver::Postgres => "$1",
         _ => "?",
     };
@@ -524,7 +539,26 @@ async fn rows_hold_the_session_json_and_its_last_activity() -> laravel::Result<(
 #[tokio::test]
 async fn garbage_collection_deletes_only_expired_sessions() -> laravel::Result<()> {
     let directory = TempDir::new("session-sqlite-gc");
-    let app = application(sqlite(&directory), ALWAYS).await?;
+    garbage_collection_contract(&application(sqlite(&directory), ALWAYS).await?).await
+}
+
+#[cfg(feature = "database-surrealdb")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_SURREALDB_URL pointing to a disposable root instance"]
+async fn surrealdb_server_refreshes_sessions_and_collects_garbage() -> laravel::Result<()> {
+    session_contract(&application(crate::support::surreal_database("sessions")?, NEVER).await?).await?;
+    garbage_collection_contract(&application(crate::support::surreal_database("sessions")?, ALWAYS).await?).await
+}
+
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test]
+async fn surrealdb_preserves_identity_invalidates_stale_sessions_and_collects_garbage() -> laravel::Result<()> {
+    let sessions = || ConnectionConfig::new("surreal+mem://test/sessions");
+    session_contract(&application(sessions(), NEVER).await?).await?;
+    garbage_collection_contract(&application(sessions(), ALWAYS).await?).await
+}
+
+async fn garbage_collection_contract(app: &Application) -> laravel::Result<()> {
     app.freeze_time();
 
     app.post("/remember").json(json!({ "name": "Expired" })).await;
@@ -537,7 +571,7 @@ async fn garbage_collection_deletes_only_expired_sessions() -> laravel::Result<(
     let mut expected = vec![kept, new];
     expected.sort();
     assert_eq!(
-        rows(&app).await?.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+        rows(app).await?.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
         expected
     );
     Ok(())

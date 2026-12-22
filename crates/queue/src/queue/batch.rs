@@ -962,7 +962,7 @@ mod unsupported {
         pub(crate) fn open(_manager: &QueueManager) -> Result<Self> {
             Err(crate::error::fail(
                 "batches are kept in database tables, which need a database driver feature: \
-                 `database-sqlite`, `database-postgres` or `database-mysql`",
+                 `database-sqlite`, `database-postgres`, `database-mysql` or `database-surrealdb`",
             ))
         }
 

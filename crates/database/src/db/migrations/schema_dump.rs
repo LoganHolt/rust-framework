@@ -1,13 +1,29 @@
-//! Schema dumps: `schema:dump` writes the database's schema to a file with the database's own
-//! command-line client, and `migrate` loads it into a database that no migration has run on.
+//! `schema:dump` writes the database's schema to a file with the database's own command-line
+//! client. SurrealDB uses its native driver. `migrate` loads the file into a database that no
+//! migration has run on.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+#[cfg(any(
+    feature = "database-sqlite",
+    feature = "database-postgres",
+    feature = "database-mysql"
+))]
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
+#[cfg(any(
+    feature = "database-sqlite",
+    feature = "database-postgres",
+    feature = "database-mysql"
+))]
 use std::process::Stdio;
 
+#[cfg(any(
+    feature = "database-sqlite",
+    feature = "database-postgres",
+    feature = "database-mysql"
+))]
 use tokio::io::AsyncWriteExt as _;
 
 use crate::Result;
@@ -21,6 +37,11 @@ use crate::config::database::SslMode;
 use crate::db::AssertSqlSafe;
 #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
 use crate::db::driver::DatabaseError;
+#[cfg(any(
+    feature = "database-sqlite",
+    feature = "database-postgres",
+    feature = "database-mysql"
+))]
 use crate::db::driver::DriverOptions;
 use crate::db::{Connection, Driver};
 
@@ -29,6 +50,7 @@ use crate::db::{Connection, Driver};
 #[derive(Clone, Default)]
 pub struct SchemaDumps {
     dumps: BTreeMap<String, SchemaFile>,
+    conflicts: std::collections::BTreeSet<String>,
 }
 
 impl fmt::Debug for SchemaDumps {
@@ -38,37 +60,64 @@ impl fmt::Debug for SchemaDumps {
 }
 
 impl SchemaDumps {
-    /// The embedded files, named `<connection>-schema.sql` or `<connection>-schema.dump`. A
-    /// `.dump` file replaces the same connection's `.sql` file.
+    /// The embedded files, named `<connection>-schema.sql`, `<connection>-schema.dump`, or
+    /// `<connection>-schema.surql`. A `.dump` file replaces the same connection's `.sql` file.
+    /// A SurrealQL dump must be the only dump for its connection.
     #[doc(hidden)]
     #[must_use]
     pub fn __new(files: &[(&'static str, &'static [u8])]) -> Self {
-        let mut dumps = BTreeMap::new();
+        let mut dumps: BTreeMap<String, SchemaFile> = BTreeMap::new();
+        let mut conflicts = std::collections::BTreeSet::new();
         for &(name, contents) in files {
             let file = SchemaFile {
                 path: Path::new("database/schema").join(name),
                 contents: Cow::Borrowed(contents),
             };
-            if let Some(connection) = name.strip_suffix("-schema.dump") {
+            if let Some((connection, extension)) = name.rsplit_once("-schema.")
+                && let Some(previous) = dumps.get(connection)
+                && previous
+                    .path
+                    .extension()
+                    .is_some_and(|ext| (ext == "surql") != (extension == "surql"))
+            {
+                conflicts.insert(connection.to_owned());
+            }
+            if let Some(connection) = name.strip_suffix("-schema.surql") {
+                dumps.insert(connection.to_owned(), file);
+            } else if let Some(connection) = name.strip_suffix("-schema.dump") {
                 dumps.insert(connection.to_owned(), file);
             } else if let Some(connection) = name.strip_suffix("-schema.sql") {
                 dumps.entry(connection.to_owned()).or_insert(file);
             }
         }
-        Self { dumps }
+        Self { dumps, conflicts }
     }
 
-    /// The connection's dump: the embedded one, or else `database/schema/<connection>-schema.dump`
-    /// or `<connection>-schema.sql` under the base path.
+    /// The connection's embedded dump, or else `database/schema/<connection>-schema.dump`,
+    /// `<connection>-schema.sql`, or `<connection>-schema.surql` under the base path.
     ///
     /// # Errors
     ///
-    /// Returns an error when the file on disk can't be read.
+    /// Returns an error when the file on disk can't be read, or the connection has both
+    /// SQL and SurrealQL dumps.
     pub fn for_connection(&self, connection: &str, base_path: &Path) -> Result<Option<SchemaFile>> {
+        let conflict = || crate::error::fail(format!("both SQL and SurrealQL schema dumps exist for `{connection}`"));
+        if self.conflicts.contains(connection) {
+            return Err(conflict());
+        }
         if let Some(dump) = self.dumps.get(connection) {
             return Ok(Some(dump.clone()));
         }
         let directory = base_path.join("database/schema");
+        if let Some(dump) = SchemaFile::read(&directory.join(format!("{connection}-schema.surql")))? {
+            if ["sql", "dump"]
+                .iter()
+                .any(|extension| dump.path.with_extension(extension).is_file())
+            {
+                return Err(conflict());
+            }
+            return Ok(Some(dump));
+        }
         match SchemaFile::read(&directory.join(format!("{connection}-schema.dump")))? {
             Some(dump) => Ok(Some(dump)),
             None => SchemaFile::read(&directory.join(format!("{connection}-schema.sql"))),
@@ -76,8 +125,8 @@ impl SchemaDumps {
     }
 }
 
-/// One schema dump: SQL, or a `pg_restore` archive when its name ends in something other than
-/// `.sql`, such as `.dump`.
+/// One schema dump. SQL files end in `.sql` and SurrealQL files in `.surql`. PostgreSQL
+/// uses `pg_restore` for other extensions, such as `.dump`.
 #[derive(Clone)]
 pub struct SchemaFile {
     /// Where the dump came from, for messages.
@@ -139,8 +188,15 @@ impl SchemaFile {
 /// Returns an error when the database's client isn't installed or fails, or the file can't be
 /// written.
 pub async fn dump(connection: &Connection, path: &Path, migration_data: bool) -> Result<()> {
+    if connection.driver().is_surrealdb() != path.extension().is_some_and(|s| s == "surql") {
+        return Err(crate::error::fail(
+            "only SurrealDB schema dumps use the .surql extension",
+        ));
+    }
     let migration_data = migration_data && connection.schema().has_table("migrations").await?;
-    let dumped = match connection.driver() {
+    let dumped: Vec<u8> = match connection.driver() {
+        #[cfg(feature = "database-surrealdb")]
+        Driver::SurrealDb => super::surreal::dump(connection, migration_data).await?,
         #[cfg(feature = "database-postgres")]
         Driver::Postgres => {
             let client = Client::postgres(connection).await?;
@@ -196,7 +252,8 @@ pub async fn dump(connection: &Connection, path: &Path, migration_data: bool) ->
             all(
                 feature = "database-postgres",
                 feature = "database-mysql",
-                feature = "database-sqlite"
+                feature = "database-sqlite",
+                feature = "database-surrealdb"
             ),
             expect(unreachable_patterns, reason = "every driver is enabled")
         )]
@@ -229,7 +286,7 @@ async fn dump_sqlite(connection: &Connection, migration_data: bool) -> Result<Ve
         let name: String = row.try_get("name")?;
         for quote in ['\'', '"'] {
             let pattern = format!(
-                r"(?m)^CREATE TABLE IF NOT EXISTS {quote}{}{quote}[^;]*;\r?\n",
+                r"(?m)^CREATE TABLE (?:IF NOT EXISTS )?{quote}{}{quote}[^;]*;\r?\n",
                 regex::escape(&name)
             );
             schema = regex::Regex::new(&pattern)
@@ -255,6 +312,19 @@ async fn dump_sqlite(connection: &Connection, migration_data: bool) -> Result<Ve
     Ok(schema.into_bytes())
 }
 
+/// Check a dump before dropping the connection's existing schema.
+#[doc(hidden)]
+pub async fn validate(connection: &Connection, dump: &SchemaFile) -> Result<()> {
+    if !connection.driver().is_surrealdb() && dump.path.extension().is_some_and(|s| s == "surql") {
+        return Err(crate::error::fail("a .surql schema dump needs a SurrealDB connection"));
+    }
+    #[cfg(feature = "database-surrealdb")]
+    if connection.driver().is_surrealdb() {
+        super::surreal::validate_dump(connection, &dump.path, &dump.contents).await?;
+    }
+    Ok(())
+}
+
 /// Load a dump into the connection's database.
 ///
 /// # Errors
@@ -262,7 +332,12 @@ async fn dump_sqlite(connection: &Connection, migration_data: bool) -> Result<Ve
 /// Returns an error when the database's client isn't installed or fails, or a statement in the
 /// dump fails.
 pub async fn load(connection: &Connection, dump: &SchemaFile) -> Result<()> {
+    if !connection.driver().is_surrealdb() {
+        validate(connection, dump).await?;
+    }
     match connection.driver() {
+        #[cfg(feature = "database-surrealdb")]
+        Driver::SurrealDb => super::surreal::load(connection, &dump.path, &dump.contents).await?,
         #[cfg(feature = "database-postgres")]
         Driver::Postgres => {
             let client = Client::postgres(connection).await?;
@@ -299,7 +374,8 @@ pub async fn load(connection: &Connection, dump: &SchemaFile) -> Result<()> {
             all(
                 feature = "database-postgres",
                 feature = "database-mysql",
-                feature = "database-sqlite"
+                feature = "database-sqlite",
+                feature = "database-surrealdb"
             ),
             expect(unreachable_patterns, reason = "every driver is enabled")
         )]
@@ -340,6 +416,11 @@ async fn writer_options(connection: &Connection) -> Result<DriverOptions> {
 
 /// How to run the database's command-line clients against the connection's writer: the
 /// arguments that connect, which come before a command's own, and the environment.
+#[cfg(any(
+    feature = "database-sqlite",
+    feature = "database-postgres",
+    feature = "database-mysql"
+))]
 struct Client {
     /// Arguments before the command's own, such as `--host=127.0.0.1`.
     connect: Vec<OsString>,
@@ -356,6 +437,11 @@ struct Client {
     in_memory: bool,
 }
 
+#[cfg(any(
+    feature = "database-sqlite",
+    feature = "database-postgres",
+    feature = "database-mysql"
+))]
 impl Client {
     fn new(connect: Vec<OsString>, env: Vec<(&'static str, OsString)>) -> Self {
         Self {
@@ -378,7 +464,11 @@ impl Client {
     async fn postgres(connection: &Connection) -> Result<Self> {
         let options = match writer_options(connection).await? {
             DriverOptions::Postgres(options) => options,
-            #[cfg(any(feature = "database-mysql", feature = "database-sqlite"))]
+            #[cfg(any(
+                feature = "database-mysql",
+                feature = "database-sqlite",
+                feature = "database-surrealdb"
+            ))]
             _ => return Err(crate::error::fail("database connection doesn't use PostgreSQL")),
         };
         let host = match &options.socket {
@@ -419,7 +509,11 @@ impl Client {
     async fn mysql(connection: &Connection) -> Result<Self> {
         let options = match writer_options(connection).await? {
             DriverOptions::MySql { options, .. } => options,
-            #[cfg(any(feature = "database-postgres", feature = "database-sqlite"))]
+            #[cfg(any(
+                feature = "database-postgres",
+                feature = "database-sqlite",
+                feature = "database-surrealdb"
+            ))]
             _ => return Err(crate::error::fail("database connection doesn't use MySQL")),
         };
         let database = options
@@ -467,7 +561,11 @@ impl Client {
     fn sqlite(connection: &Connection) -> Result<Self> {
         let options = match DriverOptions::resolve(&connection.writer_source(), &connection.base_path(), None)? {
             DriverOptions::Sqlite(options) => options,
-            #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+            #[cfg(any(
+                feature = "database-postgres",
+                feature = "database-mysql",
+                feature = "database-surrealdb"
+            ))]
             _ => return Err(crate::error::fail("database connection doesn't use SQLite")),
         };
         let mut client = Self::new(vec![options.filename.as_os_str().into()], Vec::new());
@@ -580,12 +678,22 @@ impl Client {
     }
 }
 
+#[cfg(any(
+    feature = "database-sqlite",
+    feature = "database-postgres",
+    feature = "database-mysql"
+))]
 enum Failure {
     /// The client ran and failed, with what it wrote to standard error.
     Rejected(String),
     Error(crate::Error),
 }
 
+#[cfg(any(
+    feature = "database-sqlite",
+    feature = "database-postgres",
+    feature = "database-mysql"
+))]
 fn failed(program: &str, stderr: &str) -> crate::Error {
     crate::error::fail(format!("`{program}` failed: {stderr}"))
 }
@@ -630,6 +738,11 @@ fn ssl_ca(options: &MySqlOptions) -> Option<&Path> {
 }
 
 /// The client a program belongs to, and a package that installs it.
+#[cfg(any(
+    feature = "database-sqlite",
+    feature = "database-postgres",
+    feature = "database-mysql"
+))]
 fn package(program: &str) -> (&'static str, &'static str) {
     match program {
         "pg_dump" | "psql" | "pg_restore" => ("PostgreSQL's client", "postgresql-client"),

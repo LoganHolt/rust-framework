@@ -10,13 +10,19 @@ use crate::db::{AssertSqlSafe, Connection, Driver};
 /// again.
 pub async fn drop_all(connection: &Connection) -> Result<()> {
     match connection.driver() {
+        #[cfg(feature = "database-surrealdb")]
+        Driver::SurrealDb => super::surreal::drop_all(connection).await,
         Driver::Postgres => drop_postgres(connection).await,
         #[cfg(feature = "database-mysql")]
         Driver::MySql | Driver::MariaDb => drop_mysql(connection).await,
         #[cfg(feature = "database-sqlite")]
         Driver::Sqlite => drop_sqlite(connection).await,
         #[cfg_attr(
-            all(feature = "database-mysql", feature = "database-sqlite"),
+            all(
+                feature = "database-mysql",
+                feature = "database-sqlite",
+                feature = "database-surrealdb"
+            ),
             expect(unreachable_patterns, reason = "every driver is enabled")
         )]
         _ => unreachable!("a connection's driver is always an enabled one"),
@@ -79,7 +85,7 @@ async fn drop_sqlite(connection: &Connection) -> Result<()> {
     // connection outside any, and restores the setting it found. It drops one object per statement...
     let mut lease = connection.lease().await?;
     let row = lease
-        .query_one("PRAGMA foreign_keys", &[], 6, false, false)
+        .query_one("PRAGMA foreign_keys", &Default::default(), 6, false, false)
         .await?
         .ok_or_else(|| crate::error::fail("failed to read SQLite foreign_keys setting"))?;
     let enforced = crate::db::Row(row).try_get::<i64>(0)? != 0;
@@ -146,6 +152,7 @@ const POSTGRES_OBJECTS: &str = "\
 #[cfg(any(feature = "database-mysql", feature = "database-sqlite"))]
 async fn objects(connection: &Connection) -> Result<(Vec<String>, Vec<String>)> {
     let sql = match connection.driver() {
+        Driver::SurrealDb => unreachable!("SurrealDB inspects objects through INFO FOR DB"),
         Driver::Postgres => unreachable!("PostgreSQL drops through `drop_postgres`"),
         Driver::MySql | Driver::MariaDb => {
             "SELECT CONCAT('`', REPLACE(table_name, '`', '``'), '`') AS name, table_type = 'VIEW' AS is_view \

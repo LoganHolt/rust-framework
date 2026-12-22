@@ -9,7 +9,7 @@ use super::{
 };
 use crate::Result;
 use crate::config::workflow::DatabaseStore as DatabaseStoreConfig;
-use crate::db::{Builder, Connection, DatabaseManager, col, values};
+use crate::db::{Builder, BuilderInternals as _, Connection, DatabaseManager, col, values};
 use crate::workflow::{RunId, Status};
 
 /// How many runs one prune statement deletes, within every database's limit on placeholders.
@@ -180,6 +180,14 @@ impl DatabaseStore {
 
     fn kept(&self, run: &str, token: &str) -> Result<Builder> {
         Ok(self.resumes()?.filter(col("run_id").eq(run) & col("token").eq(token)))
+    }
+
+    /// Delete the records that belong to the pruned runs.
+    async fn delete_run_data(&self, ids: &[String]) -> Result<()> {
+        self.steps()?.filter(col("run_id").is_in(ids)).delete().await?;
+        self.attributes()?.filter(col("run_id").is_in(ids)).delete().await?;
+        self.release_tokens(ids).await?;
+        self.forget_values(ids).await
     }
 
     /// Give up the runs' tokens.
@@ -688,6 +696,13 @@ impl Store for DatabaseStore {
     }
 
     async fn prune(&self, before: Timestamp) -> Result<u64> {
+        if self.connection()?.driver().is_surrealdb() {
+            return self
+                .runs()?
+                .filter(col("finished_at").lt(before))
+                .prune_with(|ids| async move { self.delete_run_data(&ids).await })
+                .await;
+        }
         let mut deleted = 0;
         loop {
             let ids: Vec<String> = self
@@ -702,10 +717,7 @@ impl Store for DatabaseStore {
                 return Ok(deleted);
             }
 
-            self.steps()?.filter(col("run_id").is_in(&ids)).delete().await?;
-            self.attributes()?.filter(col("run_id").is_in(&ids)).delete().await?;
-            self.release_tokens(&ids).await?;
-            self.forget_values(&ids).await?;
+            self.delete_run_data(&ids).await?;
             deleted += self.runs()?.filter(col("id").is_in(&ids)).delete().await?;
         }
     }

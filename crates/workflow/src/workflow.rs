@@ -610,7 +610,7 @@ impl Manager {
             #[cfg(not(feature = "database"))]
             StoreConfig::Database(_) => Err(crate::error::fail(
                 "the database workflow store needs a database driver feature: `database-sqlite`, \
-                 `database-postgres` or `database-mysql`; set `WORKFLOW_STORE=memory` to keep runs in memory",
+                 `database-postgres`, `database-mysql` or `database-surrealdb`; set `WORKFLOW_STORE=memory` to keep runs in memory",
             )),
             StoreConfig::Custom(store) => Err(crate::error::fail(format!(
                 "workflow store `{name}` uses driver `{}`, which isn't registered",

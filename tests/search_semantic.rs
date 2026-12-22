@@ -136,7 +136,8 @@ pub(crate) async fn create_tables() -> laravel::Result<()> {
     if connection.driver() == Driver::Postgres {
         connection.schema().ensure_vector_extension().await?;
     }
-    let vectors = matches!(connection.driver(), Driver::Postgres | Driver::MariaDb);
+    let vectors =
+        connection.driver().is_surrealdb() || matches!(connection.driver(), Driver::Postgres | Driver::MariaDb);
     connection
         .schema()
         .create("memos", |table| {
@@ -385,6 +386,30 @@ async fn semantic_and_hybrid_searches_rank_by_meaning(app: Application, batches:
 
 macro_rules! on_vector_databases {
     ($($scenario:ident => $database:literal,)*) => {
+        #[cfg(feature = "database-surrealdb-mem")]
+        mod surrealdb {
+            $(
+                #[tokio::test]
+                async fn $scenario() -> laravel::Result<()> {
+                    let connection = super::ConnectionConfig::new(concat!("surreal+mem://test/", $database));
+                    let (app, batches) = super::app(connection, true);
+                    super::$scenario(app, batches).await
+                }
+            )*
+        }
+
+        #[cfg(feature = "database-surrealdb")]
+        mod surrealdb_server {
+            $(
+                #[tokio::test]
+                #[ignore = "requires LARAVEL_TEST_SURREALDB_URL pointing to a disposable root instance"]
+                async fn $scenario() -> laravel::Result<()> {
+                    let (app, batches) = super::app(crate::support::surreal_database($database)?, true);
+                    super::$scenario(app, batches).await
+                }
+            )*
+        }
+
         #[cfg(feature = "database-postgres")]
         mod postgres {
             $(
@@ -467,9 +492,9 @@ async fn semantic_searches_name_what_stops_them() -> laravel::Result<()> {
         );
         assert_eq!(
             error(Memo::search("pasta").hybrid().get().await).await,
-            "the `database` engine runs a hybrid search of `Memo` on PostgreSQL with pgvector and on MariaDB 11.7 \
-             or later, but the database is SQLite; use one of them, or set `SEARCH_ENGINE` to an engine that keeps \
-             an index"
+            "the `database` engine runs a hybrid search of `Memo` on PostgreSQL with pgvector, MariaDB 11.7 \
+             or later, or SurrealDB, but the database is SQLite; use one of them, or set `SEARCH_ENGINE` to an \
+             engine that keeps an index"
         );
         assert_eq!(
             Plain::search("pasta").semantic().get().await.unwrap_err().to_string(),

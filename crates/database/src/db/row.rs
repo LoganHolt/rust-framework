@@ -135,6 +135,8 @@ macro_rules! dispatch_row {
             DriverRow::MySql($inner) => $body,
             #[cfg(feature = "database-sqlite")]
             DriverRow::Sqlite($inner) => $body,
+            #[cfg(feature = "database-surrealdb")]
+            DriverRow::SurrealDb($inner) => $body,
         }
     };
 }
@@ -276,6 +278,8 @@ impl Decode for u64 {
         match &row.0 {
             #[cfg(feature = "database-mysql")]
             DriverRow::MySql(row) => row.decode_u64(index),
+            #[cfg(feature = "database-surrealdb")]
+            DriverRow::SurrealDb(row) => row.decode_u64(index),
             #[cfg(any(feature = "database-postgres", feature = "database-sqlite"))]
             _ => Ok(Self::try_from(i64::decode(row, index)?)?),
         }
@@ -326,6 +330,8 @@ impl Decode for crate::db::Vector {
             DriverRow::Postgres(row) => Ok(row.decode_vector(index)?.into()),
             #[cfg(feature = "database-mysql")]
             DriverRow::MySql(row) => Ok(row.decode_vector(index)?.into()),
+            #[cfg(feature = "database-surrealdb")]
+            DriverRow::SurrealDb(row) => Ok(row.decode_vector(index)?.into()),
             #[cfg(feature = "database-sqlite")]
             DriverRow::Sqlite(_) => Err(crate::error::fail("SQLite has no vector columns")),
         }

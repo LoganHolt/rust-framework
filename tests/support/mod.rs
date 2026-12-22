@@ -215,12 +215,73 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_default()
 }
 
-/// One test per scenario and database: SQLite in memory, and a fresh database named `$database`
-/// on the PostgreSQL and MySQL servers the environment names. Each scenario is a function in the
-/// calling module that takes the `Application` its `app(connection)` function builds.
+// SurrealDB 4.1 can report a write conflict for simultaneous index
+// builds in separate databases. Limit how many portable scenarios
+// share the server and give migrations and groups of index builds
+// exclusive access. Workers within each test still run concurrently.
+#[cfg(feature = "database-surrealdb")]
+pub static SURREAL_SCHEMA: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_with_max_readers((), 4);
+
+#[cfg(feature = "database-surrealdb")]
+pub async fn surreal_fixture<T>(setup: impl Future<Output = T>) -> T {
+    let _guard = SURREAL_SCHEMA.write().await;
+    setup.await
+}
+
+#[cfg(feature = "database-surrealdb")]
+pub fn surreal_url(name: &str) -> laravel::Result<url::Url> {
+    let mut url = url::Url::parse(&std::env::var("LARAVEL_TEST_SURREALDB_URL")?)?;
+    let name = format!("{name}_{}", laravel::str::uuid7().simple());
+    url.path_segments_mut()
+        .expect("remote URL")
+        .pop_if_empty()
+        .pop()
+        .push(&name);
+    Ok(url)
+}
+
+#[cfg(feature = "database-surrealdb")]
+pub fn surreal_database(name: &str) -> laravel::Result<laravel::config::database::ConnectionConfig> {
+    Ok(laravel::config::database::ConnectionConfig::new(
+        surreal_url(name)?.to_string(),
+    ))
+}
+
+/// One test per scenario and database. SQLite runs in memory, and the PostgreSQL and MySQL
+/// servers the environment names each get a fresh database named `$database`. Each scenario is a
+/// function in the calling module that takes the `Application` its `app(connection)` function builds.
+///
+/// SurrealDB runs each portable scenario in memory or on a disposable server, or both, depending
+/// on the enabled features. A scenario that requires SQL syntax, such as `SKIP LOCKED`, belongs
+/// under `@sql_only`.
 #[cfg(feature = "database-sqlite")]
 macro_rules! on_each_database {
-    ($($scenario:ident => $database:literal,)*) => {
+    ($($scenario:ident => $database:literal,)* $(@sql_only $($sql:ident => $name:literal,)*)?) => {
+        on_each_database!(@sql $($scenario => $database,)* $($($sql => $name,)*)?);
+
+        #[cfg(feature = "database-surrealdb-mem")]
+        mod surrealdb {
+            $(
+                #[tokio::test]
+                async fn $scenario() -> laravel::Result<()> {
+                    let url = concat!("surreal+mem://test/", $database);
+                    super::$scenario(super::app(laravel::config::database::ConnectionConfig::new(url))).await
+                }
+            )*
+        }
+        #[cfg(feature = "database-surrealdb")]
+        mod surrealdb_server {
+            $(
+                #[tokio::test]
+                #[ignore = "requires LARAVEL_TEST_SURREALDB_URL pointing to a disposable root instance"]
+                async fn $scenario() -> laravel::Result<()> {
+                    let _guard = crate::support::SURREAL_SCHEMA.read().await;
+                    super::$scenario(super::app(crate::support::surreal_database($database)?)).await
+                }
+            )*
+        }
+    };
+    (@sql $($scenario:ident => $database:literal,)*) => {
         mod sqlite {
             $(
                 #[tokio::test]

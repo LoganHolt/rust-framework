@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, col, values};
 use laravel::http::Json;
+#[cfg(feature = "inertia")]
 use laravel::inertia::{ProvidesScrollMetadata, ScrollMetadata};
 use laravel::model::{BelongsTo, model};
 use laravel::pagination::{CursorPaginator, Paginator};
@@ -462,6 +463,7 @@ fn links_leave_out_the_pages_far_from_the_current_page() {
     );
 }
 
+#[cfg(feature = "inertia")]
 #[test]
 fn a_paginator_describes_its_pages_to_inertias_infinite_scroll() {
     let middle = Paginator::new(vec![1, 2], 6, 2, 2).scroll_metadata();
@@ -578,10 +580,12 @@ async fn cursor_contract(app: Application) -> laravel::Result<()> {
             ["C", "B"],
             "D and C share a time, so `id` orders them"
         );
+        #[cfg(feature = "inertia")]
         assert_eq!(
             first.scroll_metadata(),
             ScrollMetadata::cursors("cursor", None, first.next_cursor(), None)
         );
+        #[cfg(feature = "inertia")]
         assert_eq!(
             second.scroll_metadata(),
             ScrollMetadata::cursors(
@@ -712,6 +716,19 @@ async fn borrowed_cursor_inputs_fetch_the_same_page() -> laravel::Result<()> {
             Ok(())
         })
         .await
+}
+
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test]
+async fn cursor_pages_follow_the_ordering_both_ways_on_surrealdb() -> laravel::Result<()> {
+    cursor_contract(cursor_app(ConnectionConfig::new("surreal+mem://test/articles"))).await
+}
+
+#[cfg(feature = "database-surrealdb")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_SURREALDB_URL pointing to a disposable root instance"]
+async fn cursor_pages_follow_the_ordering_both_ways_on_surrealdb_server() -> laravel::Result<()> {
+    cursor_contract(cursor_app(crate::support::surreal_database("articles")?)).await
 }
 
 #[tokio::test]

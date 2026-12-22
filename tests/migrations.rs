@@ -6,6 +6,7 @@ use laravel::foundation::StartupError;
 use laravel::testing::MakesConsoleRequests;
 use laravel::time::Timestamp;
 
+use crate::framework;
 use crate::support::TempDir;
 
 const USERS: &str = "2026_01_01_000000_create_users_table";
@@ -15,7 +16,6 @@ const POSTS: &str = "2026_03_01_000000_create_posts_table";
 
 db::migrations!(pub fn users = "tests/fixtures/migrations/users");
 db::migrations!(pub fn audits = "tests/fixtures/migrations/audits");
-db::migrations!(fn framework = "tests/fixtures/migrations/framework");
 db::migrations!(fn failing = "tests/fixtures/migrations/failing");
 db::migrations!(fn failing_connection = "tests/fixtures/migrations/failing-connection");
 

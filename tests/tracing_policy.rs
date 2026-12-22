@@ -265,6 +265,15 @@ async fn plant() -> laravel::Result<&'static str> {
     let missing = format!(r#"select "id" from "missing" where "status" = '{LITERAL}'"#);
     let _ = connection.query(db::AssertSqlSafe(missing)).select().await;
 
+    #[cfg(feature = "database-surrealdb-mem")]
+    {
+        let surreal = DatabaseManager::new(&Database::default(), std::env::temp_dir())
+            .connect(ConnectionConfig::new("surreal+mem://test/telemetry"))?;
+        let query = format!("CREATE ONLY invoices:{CAST} SET memo = \"{LITERAL}\", customer = $_p1 // {BODY}");
+        surreal.query(db::AssertSqlSafe(query)).bind(BOUND).insert().await?;
+        surreal.close().await;
+    }
+
     // Nested savepoints, and a commit that a deferred foreign key fails, which Laravel rolls back...
     db::query!(
         connection,
@@ -580,6 +589,14 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
             .has("messaging.operation.name", "process")
             .has("messaging.operation.type", "process"),
     ];
+    #[cfg(feature = "database-surrealdb-mem")]
+    rows.push(
+        Row::new("CREATE invoices", SpanKind::Client)
+            .has("db.system.name", "surrealdb")
+            .has("db.operation.name", "CREATE")
+            .has("db.collection.name", "invoices")
+            .has("db.query.text", "CREATE ONLY ? : ? SET ? = ? , ? = $_p1"),
+    );
     if postgres {
         rows.push(
             Row::new("SELECT", SpanKind::Client)

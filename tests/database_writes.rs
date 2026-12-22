@@ -293,8 +293,41 @@ async fn a_locked_aggregate_locks_the_rows_it_reads(app: Application) -> laravel
     .await
 }
 
+async fn deleting_in_batches_limits_the_whole_query_and_keeps_its_filters(app: Application) -> laravel::Result<()> {
+    use std::time::Duration;
+
+    app.scope(async || {
+        let connection = db::default_connection()?;
+        connection.schema().drop_if_exists("drafts").await?;
+        connection
+            .schema()
+            .create("drafts", |table| {
+                table.string("id").primary();
+                table.boolean("expired");
+            })
+            .await?;
+        let drafts = db::table("drafts");
+        drafts
+            .insert(["a", "b", "c", "d", "e"].map(|key| values! { id: key, expired: key != "c" }))
+            .await?;
+        let expired = drafts.clone().filter(col("expired").eq(true));
+        let within = Duration::from_secs(10);
+
+        assert_eq!(expired.clone().limit(3).delete_in_batches(2, within).await?, 3);
+        assert_eq!(drafts.clone().order_by("id").pluck::<String>("id").await?, ["c", "e"]);
+        assert_eq!(expired.delete_in_batches(2, within).await?, 1);
+        assert_eq!(expired.delete_in_batches(2, within).await?, 0);
+        assert_eq!(drafts.pluck::<String>("id").await?, ["c"]);
+        Ok(())
+    })
+    .await
+}
+
 on_each_database! {
-    a_locked_aggregate_keeps_the_lock_on_derived_queries => "laravel_writes_locked_aggregate",
+    deleting_in_batches_limits_the_whole_query_and_keeps_its_filters => "laravel_writes_batches",
     upserts_read_the_tables_alias => "laravel_writes_upsert_alias",
+
+    @sql_only
+    a_locked_aggregate_keeps_the_lock_on_derived_queries => "laravel_writes_locked_aggregate",
     a_locked_aggregate_locks_the_rows_it_reads => "laravel_writes_locked_aggregate_rows",
 }

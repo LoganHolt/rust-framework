@@ -170,6 +170,7 @@ pub(crate) fn create_batch_tables(driver: Driver) -> [&'static str; 2] {
 pub(crate) async fn application(url: String, default: &'static str) -> Application {
     let app = Application::configure()
         .replace_env(Env::default())
+        .with_migrations(crate::framework())
         .with_config(move |config, _| {
             config.queue.default = default.into();
             config.database.default = "primary".into();
@@ -187,6 +188,9 @@ pub(crate) async fn application(url: String, default: &'static str) -> Applicati
         .create();
     app.scope(async || {
         let connection = db::default_connection()?;
+        if connection.driver().is_surrealdb() {
+            return db::migrate().await.map(drop);
+        }
         for table in ["job_batch_jobs", "job_batches", "failed_jobs", "jobs"] {
             connection
                 .query(db::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
@@ -244,9 +248,15 @@ async fn find(app: &Application, id: BatchId) -> queue::Batch {
 
 async fn counts(app: &Application, id: BatchId) -> (i64, i64, i64) {
     app.scope(async || {
-        let row = db::default_connection()?
+        let connection = db::default_connection()?;
+        let target = if connection.driver().is_surrealdb() {
+            format!("type::record('job_batches', '{id}')")
+        } else {
+            format!("'{id}'")
+        };
+        let row = connection
             .query(db::AssertSqlSafe(format!(
-                "SELECT total_jobs, pending_jobs, failed_jobs FROM job_batches WHERE id = '{id}'"
+                "SELECT total_jobs, pending_jobs, failed_jobs FROM job_batches WHERE id = {target}"
             )))
             .select_one()
             .await?
@@ -540,8 +550,10 @@ async fn a_chain_that_cant_go_on_after_its_batch_fails_and_finishes_its_own_batc
 #[tokio::test]
 async fn jobs_add_to_and_cancel_their_batch_and_a_retry_clears_a_failure() {
     let directory = crate::support::TempDir::new("queue-batches-running");
-    let app = sqlite(&directory, "database").await;
+    running_contract(sqlite(&directory, "database").await).await
+}
 
+async fn running_contract(app: Application) {
     let id = dispatch(
         &app,
         queue::batch([item_then("loader", "add:x,y")]).then(Note("then".into())),
@@ -740,8 +752,36 @@ async fn sqlite_batches_finish_once_when_jobs_finish_concurrently() {
 #[tokio::test]
 async fn a_batch_dispatched_in_a_transaction_waits_for_the_commit() {
     let directory = crate::support::TempDir::new("queue-batches-transaction");
-    let app = sqlite(&directory, "database").await;
+    after_commit_contract(sqlite(&directory, "database").await).await
+}
 
+#[cfg(feature = "database-surrealdb")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires LARAVEL_TEST_SURREALDB_URL pointing to a disposable root instance"]
+async fn surrealdb_server_commits_one_completion_for_concurrent_jobs() -> laravel::Result<()> {
+    let url = crate::support::surreal_url("batches")?;
+    let app = crate::support::surreal_fixture(application(url.to_string(), "database")).await;
+    concurrent_completion_contract(&app).await;
+    let url = crate::support::surreal_url("commits")?;
+    let app = crate::support::surreal_fixture(application(url.to_string(), "database")).await;
+    after_commit_contract(app).await;
+    Ok(())
+}
+
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn surrealdb_batches_finish_once_when_jobs_finish_concurrently() {
+    concurrent_completion_contract(&application("surreal+mem://test/batch".into(), "database").await).await;
+}
+
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test]
+async fn surrealdb_batches_support_retries_cancellation_and_dispatch_after_commit() {
+    running_contract(application("surreal+mem://test/batch".into(), "database").await).await;
+    after_commit_contract(application("surreal+mem://test/batch".into(), "database").await).await;
+}
+
+async fn after_commit_contract(app: Application) {
     let (during, committed) = app
         .scope(async || {
             let connection = db::default_connection().unwrap();
@@ -758,7 +798,13 @@ async fn a_batch_dispatched_in_a_transaction_waits_for_the_commit() {
                     laravel::context::add("tenant", "acme");
                     id = Some(queue::batch([item_then("a", "tenant")]).await?);
                     laravel::context::add("tenant", "added after the dispatch");
-                    tx.query("SELECT COUNT(*) FROM job_batches").scalar::<i64>().await
+                    tx.query(if tx.driver().is_surrealdb() {
+                        "RETURN count((SELECT id FROM job_batches))"
+                    } else {
+                        "SELECT COUNT(*) FROM job_batches"
+                    })
+                    .scalar::<i64>()
+                    .await
                 })
                 .await
                 .unwrap();
@@ -1324,6 +1370,53 @@ async fn retry_batch_pushes_back_the_failed_jobs_of_batches_that_were_not_cancel
         .await
         .unwrap();
     assert_eq!(failed, Some(1), "the cancelled batch's failed job is kept");
+}
+
+#[cfg(feature = "database-surrealdb-mem")]
+#[tokio::test]
+async fn surrealdb_prunes_jobs_only_with_their_batch() -> laravel::Result<()> {
+    let app = application("surreal+mem://test/prune".into(), "database").await;
+    let old = dispatch(&app, queue::batch([item("first"), item("second")])).await;
+    let recent = dispatch(&app, queue::batch([item("third")])).await;
+    app.scope(async || {
+        let db = db::default_connection()?;
+        db.table("job_batches")
+            .filter(db::col("id").eq(old.to_string()))
+            .update(db::values! { finished_at: jiff::Timestamp::UNIX_EPOCH })
+            .await?;
+        db.query("DEFINE EVENT hold_jobs ON job_batch_jobs WHEN $event = 'DELETE' THEN { THROW 'held' }")
+            .statement()
+            .await
+    })
+    .await?;
+
+    app.command("queue:prune-batches").await.assert_failed();
+    app.scope(async || {
+        assert_eq!(db::table("job_batches").count().await?, 2);
+        assert_eq!(db::table("job_batch_jobs").count().await?, 3);
+        db::default_connection()?
+            .query("REMOVE EVENT hold_jobs ON job_batch_jobs")
+            .statement()
+            .await
+    })
+    .await?;
+
+    app.command("queue:prune-batches")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("1 finished batch deleted.");
+    app.scope(async || {
+        assert_eq!(
+            db::table("job_batches").pluck::<String>("id").await?,
+            [recent.to_string()]
+        );
+        assert_eq!(
+            db::table("job_batch_jobs").pluck::<String>("batch_id").await?,
+            [recent.to_string()]
+        );
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

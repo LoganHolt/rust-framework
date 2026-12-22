@@ -18,11 +18,16 @@ use futures_util::FutureExt as _;
 use futures_util::future::BoxFuture;
 use jiff::ZonedDateTimeArithmetic;
 
+#[cfg(feature = "database-surrealdb")]
+mod surrealdb;
+#[cfg(feature = "database-surrealdb")]
+pub use surrealdb::{SurrealAuthLevel, SurrealOptions, SurrealProtocol};
+
 use super::Env;
 use crate::db::{SqlSafeStr, SqlStr};
 use crate::time::ExactDuration;
 
-/// The named database connections, each to SQLite, PostgreSQL, MySQL, or MariaDB.
+/// The named database connections, each to SQLite, PostgreSQL, MySQL, MariaDB, or SurrealDB.
 ///
 /// | Field | Variable | Default |
 /// | --- | --- | --- |
@@ -200,8 +205,9 @@ pub struct ConnectionConfig {
     /// The most physical connections that each host's pool opens. The default is 10. Use 1 for
     /// an in-memory SQLite database.
     pub max_connections: u32,
-    /// The number of fractional digits of seconds that times keep, from 0 for whole seconds to 6
-    /// for microseconds. The default is 6. Timestamps, date-times, and times are truncated to this
+    /// The number of fractional digits of seconds that times keep, from 0 for whole seconds
+    /// to 6 for microseconds, or up to 9 on SurrealDB. The default is 6.
+    /// Timestamps, date-times, and times are truncated to this
     /// precision before they reach the database. The schema builder's time columns use it too,
     /// unless they set their own [`precision`](crate::db::schema::ColumnDefinition::precision).
     pub time_precision: u8,
@@ -305,6 +311,23 @@ impl ConnectionConfig {
         Self::from_source(Source::MariaDb(options))
     }
 
+    /// Returns a SurrealDB connection that uses typed options.
+    ///
+    /// ```
+    /// # #[cfg(feature = "database-surrealdb")] {
+    /// use laravel::config::database::{ConnectionConfig, SurrealOptions};
+    ///
+    /// let options = SurrealOptions::new().host("localhost").namespace("app").database("main");
+    ///
+    /// let config = ConnectionConfig::surrealdb(options);
+    /// # }
+    /// ```
+    #[cfg(feature = "database-surrealdb")]
+    #[must_use]
+    pub const fn surrealdb(options: SurrealOptions) -> Self {
+        Self::from_source(Source::SurrealDb(options))
+    }
+
     const fn from_source(source: Source) -> Self {
         Self {
             source,
@@ -399,7 +422,7 @@ impl ConnectionConfig {
     }
 
     /// Sets the number of fractional digits of seconds that times keep, from 0 for whole seconds
-    /// to 6 for microseconds. The default is 6.
+    /// to 6 for microseconds, or up to 9 on SurrealDB. The default is 6.
     ///
     /// ```
     /// use laravel::config::database::ConnectionConfig;
@@ -459,7 +482,10 @@ impl ConnectionConfig {
     /// [`acquire_timeout`](Self::acquire_timeout), and not when the pool hands out a connection
     /// that's already open, so a password only needs to stay valid until the connection has
     /// logged in. When the provider fails, acquiring the connection fails with its error.
-    /// PostgreSQL and MySQL connections use it; SQLite connections have no password and refuse it.
+    /// PostgreSQL and MySQL connections use it. SQLite connections have no password and refuse it.
+    /// Authenticated remote SurrealDB connections use it for passwords, bearer keys, or database
+    /// tokens. If a SurrealDB session expires, the next connection asks the provider for a fresh
+    /// credential. Embedded SurrealDB connections refuse the provider.
     ///
     /// ```
     /// use laravel::config::database::ConnectionConfig;
@@ -525,7 +551,8 @@ pub struct PasswordRequest {
     pub host: String,
     /// The server's TCP port.
     pub port: u16,
-    /// The user that the connection logs in as.
+    /// The user that the connection logs in as. SurrealDB passes the access
+    /// method name for a bearer grant and `token` for a database token.
     pub username: String,
 }
 
@@ -560,11 +587,11 @@ impl fmt::Debug for ConnectionConfig {
 
 /// What a connection connects to, as a URL or as typed options for one driver.
 ///
-/// A URL's scheme selects its driver: `sqlite:`, `postgres://` or `postgresql://`, `mysql://`, or
-/// `mariadb://`. MySQL and MariaDB share a driver but not every statement, so the scheme also
-/// tells the query and schema builders which of the two to write SQL for. SQLite paths, including
-/// the filenames in typed options, are relative to the application's base path. Each typed
-/// options variant needs its driver's Cargo feature.
+/// A URL's scheme selects its driver. Supported schemes include `sqlite:`, `postgres://`,
+/// `postgresql://`, `mysql://`, `mariadb://`, and `surreal://`. MySQL and MariaDB share a driver
+/// but not every statement, so the scheme also tells the query and schema builders which of the
+/// two to write SQL for. SQLite paths, including the filenames in typed options, are relative to
+/// the application's base path. Each typed options variant needs its driver's Cargo feature.
 ///
 /// ```
 /// use laravel::config::database::{ConnectionConfig, Source};
@@ -593,6 +620,9 @@ pub enum Source {
     /// Typed MySQL options for a MariaDB server.
     #[cfg(feature = "database-mysql")]
     MariaDb(MySqlOptions),
+    /// Typed SurrealDB transport, scope and authentication settings.
+    #[cfg(feature = "database-surrealdb")]
+    SurrealDb(SurrealOptions),
 }
 
 /// TLS mode for PostgreSQL and MySQL connections.
@@ -1187,6 +1217,8 @@ impl fmt::Debug for Source {
             Self::MySql(_) => "MySql",
             #[cfg(feature = "database-mysql")]
             Self::MariaDb(_) => "MariaDb",
+            #[cfg(feature = "database-surrealdb")]
+            Self::SurrealDb(_) => "SurrealDb",
         };
 
         write!(f, "{variant}([redacted])")
@@ -1224,8 +1256,9 @@ impl Endpoint {
         }
     }
 
-    /// Returns an endpoint that connects to other PostgreSQL or MySQL hosts, such as `replica-1`
-    /// or `10.0.0.6:5432`, and keeps the source's credentials, database, and options.
+    /// Returns an endpoint that connects to other PostgreSQL, MySQL, or remote SurrealDB hosts,
+    /// such as `replica-1` or `10.0.0.6:5432`, and keeps the source's credentials, database, and
+    /// options.
     pub fn hosts(addresses: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             hosts: addresses

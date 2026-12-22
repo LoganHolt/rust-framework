@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use laravel::config::Env;
 use laravel::config::database::{ConnectionConfig, Database, Endpoint, Host, Source};
-use laravel::db::{DatabaseManager, Driver};
+use laravel::db::DatabaseManager;
+#[cfg(feature = "database-mysql")]
+use laravel::db::Driver;
 
 fn manager() -> DatabaseManager {
     DatabaseManager::new(&Database::default(), "/tmp")

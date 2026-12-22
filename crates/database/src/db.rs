@@ -15,8 +15,14 @@ mod literal;
 pub mod migrations;
 mod pools;
 mod query;
+#[cfg(feature = "database-surrealdb")]
+mod record_id;
 mod row;
 mod sanitize;
+#[cfg(feature = "database-surrealdb")]
+mod surreal;
+#[cfg(feature = "database-surrealdb")]
+mod surrealql;
 pub(crate) use laravel_core::db::routing;
 pub mod schema;
 #[doc(hidden)]
@@ -48,7 +54,7 @@ pub use self::builder::{
     Builder, Condition, Direction, Expr, InOrderOfColumn, IntoColumn, IntoCondition, IntoExpr, IntoList, IntoRows,
     IntoSelections, IntoUpdates, IntoVector, MultipleRecordsFound, Order, OrderColumn, Raw, RecordNotFound, Search,
     Selection, Source, Sql, Values, Vector, all, any, any_present, col, excluded, exists, expr, random, search, sub,
-    table, union, union_all, vector,
+    table, union, union_all, values, vector,
 };
 /// What the framework's search crate reads from conditions, orders, and queries. `laravel`
 /// doesn't export them.
@@ -83,14 +89,20 @@ pub use self::seeders::{__Seeder, __seed, Seeders};
 pub(crate) use self::temporal::truncate_timestamp;
 pub use self::transaction::Transaction;
 pub use self::value::{EncodedJson, Nullable, Value};
-pub use crate::__db_values as values;
+#[cfg(feature = "database-surrealdb")]
+pub use self::{
+    builder::relate,
+    driver::surreal::live::{LiveAction, LiveError, LiveNotification, LiveQuery},
+    record_id::{RecordId, RecordKey, RecordKeyPart, RecordKeyRange},
+    surreal::{EncodedSurreal, Surreal},
+};
 pub use laravel_rust_database_macros::{Embed, FromRow, Json, migrations, query, raw, seeder};
 #[doc(hidden)]
 pub use serde::Serialize as __Serialize;
 #[doc(hidden)]
 pub use serde::de::DeserializeOwned as __DeserializeOwned;
 
-/// The SQL dialect a connection uses.
+/// The SQL or SurrealQL dialect a connection uses.
 ///
 /// MySQL and MariaDB share a wire protocol, but each accepts statements the other rejects, so
 /// they're separate dialects. A `mariadb://` URL or
@@ -105,15 +117,74 @@ pub enum Driver {
     MariaDb,
     /// SQLite.
     Sqlite,
+    /// The native SurrealQL dialect.
+    SurrealDb,
+}
+
+/// The four SQL grammars share a compiler. SurrealQL has its own statement
+/// and schema compilers, so it cannot inherit a SQL-only fallback by accident.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SqlDialect {
+    Postgres,
+    MySql,
+    MariaDb,
+    Sqlite,
+}
+
+impl SqlDialect {
+    const fn driver(self) -> Driver {
+        match self {
+            Self::Postgres => Driver::Postgres,
+            Self::MySql => Driver::MySql,
+            Self::MariaDb => Driver::MariaDb,
+            Self::Sqlite => Driver::Sqlite,
+        }
+    }
 }
 
 impl Driver {
+    const fn sql_dialect(self) -> Option<SqlDialect> {
+        match self {
+            Self::Postgres => Some(SqlDialect::Postgres),
+            Self::MySql => Some(SqlDialect::MySql),
+            Self::MariaDb => Some(SqlDialect::MariaDb),
+            Self::Sqlite => Some(SqlDialect::Sqlite),
+            Self::SurrealDb => None,
+        }
+    }
+
+    /// Whether this connection uses the SurrealQL dialect.
+    #[must_use]
+    pub const fn is_surrealdb(self) -> bool {
+        matches!(self, Self::SurrealDb)
+    }
+
+    const fn supports_savepoints(self) -> bool {
+        !self.is_surrealdb()
+    }
+
+    /// Write one placeholder for both the query builder and `query!`.
+    fn placeholder(self, sql: &mut String, position: usize) {
+        use std::fmt::Write as _;
+
+        match self {
+            Driver::Postgres => {
+                let _ = write!(sql, "${position}");
+            }
+            Driver::SurrealDb => {
+                let _ = write!(sql, "$_p{position}");
+            }
+            Driver::MySql | Driver::MariaDb | Driver::Sqlite => sql.push('?'),
+        }
+    }
+
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Postgres => "PostgreSQL",
             Self::MySql => "MySQL",
             Self::MariaDb => "MariaDB",
             Self::Sqlite => "SQLite",
+            Self::SurrealDb => "SurrealDB",
         }
     }
 
@@ -125,6 +196,13 @@ impl Driver {
 }
 
 /// The database's name, such as `PostgreSQL` or `MariaDB`.
+/// A connection can't select SurrealDB without the `database-surrealdb` feature. Code that
+/// needs the driver's modules is therefore unreachable for it in a build without them.
+#[cfg(not(feature = "database-surrealdb"))]
+pub(crate) fn surrealdb_is_disabled() -> ! {
+    unreachable!("a SurrealDB connection requires the `database-surrealdb` feature")
+}
+
 impl fmt::Display for Driver {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.name())
@@ -141,6 +219,9 @@ struct Entry {
     diagnostics: Arc<Diagnostics>,
     global_diagnostics: Arc<Diagnostics>,
     lifecycle: Arc<Lifecycle>,
+    /// The service connection's socket, when this entry is a record user's and shares it.
+    #[cfg(feature = "database-surrealdb")]
+    record_user_transport: Option<driver::surreal::SharedTransport>,
 }
 
 impl Entry {
@@ -167,7 +248,71 @@ impl Entry {
             diagnostics: Arc::default(),
             global_diagnostics: Arc::clone(&manager.diagnostics),
             lifecycle: Arc::clone(&manager.lifecycle),
+            #[cfg(feature = "database-surrealdb")]
+            record_user_transport: None,
         })
+    }
+
+    /// A sibling connection for one end user, signed in with their record `token`.
+    ///
+    /// It gets pools of its own, so a session never changes identity between the
+    /// service and a user. Its sessions open on `transport`, the service's socket,
+    /// when there is one to share, and connect for themselves otherwise. It keeps the service connection's endpoint, namespace,
+    /// database and TLS settings, and drops everything that belongs to the service
+    /// identity: its credentials, password provider, replicas and setup queries.
+    #[cfg(feature = "database-surrealdb")]
+    fn record_user(&self, token: String, transport: Option<driver::surreal::SharedTransport>) -> Result<Arc<Self>> {
+        use crate::config::database::{Host, Source, SurrealAuthLevel};
+
+        if !self.driver.is_surrealdb() {
+            return Err(crate::error::fail(
+                "only a SurrealDB connection can run queries as a record user",
+            ));
+        }
+        // The user's writes must reach the same server as the service's writes.
+        let writer_address = self
+            .config
+            .write
+            .iter()
+            .flat_map(|write| &write.hosts)
+            .find_map(|host| match host {
+                Host::Address(address) => Some(address.as_str()),
+                Host::Url(_) => None,
+            });
+        let service = driver::surreal::Options::resolve(&self.writer_source(), &self.base_path, writer_address)?;
+        let mut user = service.settings;
+        if user.protocol.embedded() {
+            return Err(crate::error::fail(
+                "an embedded SurrealDB engine doesn't sign users in, so it can't run queries as a record user",
+            ));
+        }
+        user.auth_level = SurrealAuthLevel::Token;
+        user.token = Some(token);
+        user.username = None;
+        user.password = None;
+        user.bearer_access = None;
+        user.bearer_key = None;
+
+        let mut config = self.config.clone();
+        config.source = Source::SurrealDb(user);
+        config.password_provider = None;
+        config.read = None;
+        config.write = None;
+        config.init_sql = Vec::new();
+
+        static NEXT_USER_ID: AtomicU64 = AtomicU64::new(1 << 62);
+        Ok(Arc::new(Self {
+            id: NEXT_USER_ID.fetch_add(1, Ordering::Relaxed),
+            name: "record-user".into(),
+            driver: self.driver,
+            pools: Mutex::new(Arc::new(Pools::new(Mode::Configured, &config))),
+            config,
+            base_path: self.base_path.clone(),
+            diagnostics: Arc::default(),
+            global_diagnostics: Arc::clone(&self.global_diagnostics),
+            lifecycle: Arc::clone(&self.lifecycle),
+            record_user_transport: transport,
+        }))
     }
 
     fn pools(&self) -> Arc<Pools> {

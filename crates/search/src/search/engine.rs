@@ -433,12 +433,13 @@ pub(crate) mod database {
     use crate::db::{self, Builder, BuilderInternals as _, Condition, Driver, ExprInternals as _, Order, col};
 
     use super::super::Searchable;
-    use super::super::index::{EMBEDDING_COLUMN, Index, Text};
+    use super::super::index::{EMBEDDING_COLUMN, Index, Text, key_json};
+    use super::super::semantic::{self, RankedKeys};
     use super::Search;
 
     /// The query that answers `search`: `base` with the text conditions, the filters, and the
     /// orders, which the database runs as they are. Without an order, the rows whose full-text
-    /// fields match best come first on PostgreSQL, MySQL, and MariaDB, then the newest keys.
+    /// fields match best come first on PostgreSQL, MySQL, MariaDB, and SurrealDB, then the newest keys.
     ///
     /// A document struct's fields that aren't model columns aren't matched as text, and a filter
     /// or an order on one fails.
@@ -569,6 +570,33 @@ pub(crate) mod database {
         query
     }
 
+    /// Combine the filtered text and semantic matches, most relevant first.
+    pub(crate) async fn hybrid<M: Searchable>(
+        text: Builder<M>,
+        meaning: Builder<M>,
+        text_weight: f64,
+        semantic_weight: f64,
+    ) -> Result<RankedKeys> {
+        let keys = |keys: Vec<M::Key>| keys.iter().map(key_json::<M>).collect::<Result<Vec<_>>>();
+
+        // SurrealDB can fuse both queries in one statement when they have the same weight...
+        #[cfg(feature = "database-surrealdb")]
+        if text.driver()?.is_surrealdb() && text_weight == semantic_weight {
+            let key = M::META.key.expr().alias("id");
+            let text = text.untyped().select([key.clone()]);
+            let meaning = meaning.untyped().select([key]);
+            let fused = text
+                .rank_fusion(&meaning, semantic::FUSED, semantic::RANK_CONSTANT)
+                .select_as::<M::Key>()
+                .await?;
+            return Ok(RankedKeys(keys(fused)?));
+        }
+
+        let text = keys(text.pluck(M::META.key).await?)?;
+        let meaning = keys(meaning.pluck(M::META.key).await?)?;
+        Ok(semantic::fuse(&[(&text, text_weight), (&meaning, semantic_weight)]))
+    }
+
     fn with_filters<M>(query: Builder<M>, filters: &[Condition]) -> Builder<M> {
         filters.iter().fold(query, |query, filter| query.filter(filter.clone()))
     }
@@ -576,14 +604,13 @@ pub(crate) mod database {
     /// Fail unless the database of `base` compares vectors, for a search of `M` as `what`
     /// describes.
     pub(crate) fn compares_vectors<M: Searchable>(base: &Builder<M>, what: &str) -> Result<()> {
-        let database = match base.driver()? {
-            Driver::Postgres | Driver::MariaDb => return Ok(()),
-            Driver::MySql => "MySQL",
-            Driver::Sqlite => "SQLite",
-        };
+        let database = base.driver()?;
+        if database.is_surrealdb() || matches!(database, Driver::Postgres | Driver::MariaDb) {
+            return Ok(());
+        }
 
         Err(crate::error::fail(format!(
-            "the `database` engine runs a {what} of `{}` on PostgreSQL with pgvector and on MariaDB 11.7 or later, \
+            "the `database` engine runs a {what} of `{}` on PostgreSQL with pgvector, MariaDB 11.7 or later, or SurrealDB, \
              but the database is {database}; use one of them, or set `SEARCH_ENGINE` to an engine that keeps an \
              index",
             M::META.name

@@ -30,6 +30,7 @@ pub(super) enum State {
     /// The driver must confirm the transaction is still open before the next command.
     NeedsVerification,
     /// PostgreSQL rejects further statements until we roll back the transaction or savepoint.
+    /// On SurrealDB, the whole transaction must roll back because there are no savepoints.
     Aborted(Error),
     /// The server's transaction state is unknown, so the connection must be discarded.
     Uncertain(Uncertainty),
@@ -116,26 +117,67 @@ where
     }
 }
 
-pub(super) async fn run<T, F, BeginFuture>(
-    attempts: u32,
-    mut begin: impl FnMut() -> BeginFuture,
-    callback: F,
-    retryable: impl Fn(&Error) -> bool,
-) -> Result<T>
-where
-    BeginFuture: Future<Output = Result<Transaction<'static>>>,
-    F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T> + Clone,
-{
-    if attempts == 0 {
-        return Err(crate::error::fail("transaction attempts must be positive"));
+impl Connection {
+    /// Retry a complete transaction only after a confirmed abort. The previous
+    /// attempt has released its connection before we wait for the next one.
+    pub(super) async fn retry_transaction<T, F>(&self, attempts: u32, mut run: impl FnMut() -> F) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        if attempts == 0 {
+            return Err(crate::error::fail("transaction attempts must be positive"));
+        }
+        let (attempts, retryable) = self.retry_policy(attempts);
+        for attempt in 1..=attempts {
+            match run().await {
+                Err(error) if attempt < attempts && retryable(&error) => {
+                    // Workers reading the same queue head can collide on every retry...
+                    if self.driver().is_surrealdb() {
+                        let window = 4_u32 << attempt.min(7);
+                        let delay = 1 + getrandom::u32().unwrap_or(window / 2) % window;
+                        tokio::time::sleep(std::time::Duration::from_millis(delay.into())).await;
+                    }
+                }
+                result => return result,
+            }
+        }
+        unreachable!("positive attempt count returns on its final attempt")
     }
-    for attempt in 1..=attempts {
-        match run_once(begin(), callback.clone()).await {
-            Err(error) if attempt < attempts && retryable(&error) => {}
-            result => return result,
+
+    /// Keep a group of writes atomic. Drivers with savepoints can roll back
+    /// just this group. Without one, a failed or interrupted group must
+    /// prevent the surrounding transaction from committing a partial write.
+    pub(crate) async fn atomic_write<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        if !self.driver().supports_savepoints()
+            && let Some(joined) = self.joined(None)?
+        {
+            let mut guard = WriteGuard(Some(joined.pinned));
+            let result = work.await;
+            if result.is_ok() {
+                guard.0 = None;
+            }
+            return result;
+        }
+        self.transaction(async move |_| work.await).await
+    }
+}
+
+struct WriteGuard(Option<Pinned>);
+
+impl Drop for WriteGuard {
+    fn drop(&mut self) {
+        let Some(pinned) = &self.0 else { return };
+        let Ok(mut physical) = pinned.shared.physical.try_lock() else {
+            pinned.shared.abandoned.store(true, Ordering::Release);
+            return;
+        };
+        // A hook can fail between writes. Keep the original error when a query already failed...
+        if physical.state.is_usable() {
+            physical.state = State::Aborted(crate::error::fail(
+                "a group of writes did not finish and SurrealDB cannot roll it back separately",
+            ));
         }
     }
-    unreachable!("positive attempt count returns on its final attempt")
 }
 
 /// A transaction on one writer connection, or a savepoint inside one.
@@ -165,6 +207,11 @@ impl<'c> Transaction<'c> {
     /// Begin a level inside `outer`: a root transaction inside a newly shared connection's depth zero,
     /// or a savepoint inside an open level, whose frame is `parent`.
     pub(super) async fn new(connection: Connection, outer: Pinned, parent: Option<Arc<Frame>>) -> Result<Self> {
+        if !connection.driver().supports_savepoints() && outer.depth != 0 {
+            return Err(crate::error::fail(
+                "SurrealDB doesn't support nested transactions or savepoints",
+            ));
+        }
         let shared = Arc::clone(&outer.shared);
         let pinned = Pinned {
             shared: Arc::clone(&shared),
@@ -232,6 +279,7 @@ impl<'c> Transaction<'c> {
 
     /// Begin a savepoint inside this transaction. Committing the savepoint releases it, and its writes
     /// commit with the outer transaction. Rolling it back undoes only its own writes.
+    /// SurrealDB has no savepoints. Calling `begin` returns an error and leaves this transaction open.
     ///
     /// # Errors
     ///
@@ -492,6 +540,7 @@ fn rejected_by_database(driver: Driver, error: &Error, committing: bool) -> bool
         Driver::MySql | Driver::MariaDb if committing => {
             cause.invalidates_transaction(driver) || server.mysql_errno == Some(1205)
         }
+        Driver::SurrealDb => !committing || cause.is_retryable(driver),
         Driver::Postgres | Driver::MySql | Driver::MariaDb => true,
     }
 }
@@ -665,6 +714,11 @@ pub(super) struct Locked {
 }
 
 impl Locked {
+    #[cfg(feature = "database-surrealdb")]
+    pub(super) async fn surreal_version(&mut self) -> Result<String> {
+        self.physical.connection.surreal_version().await
+    }
+
     pub(super) const fn pinned(&self) -> &Pinned {
         &self.pinned
     }
@@ -842,7 +896,7 @@ impl Locked {
         let span = super::query::span(driver, &display_sql);
         let connection: &mut DriverConn = &mut self.physical.connection;
         let started = std::time::Instant::now();
-        let result = tracing::Instrument::instrument(connection.execute_simple(&exec_sql), span.clone())
+        let result = tracing::Instrument::instrument(connection.lifecycle(command, &exec_sql), span.clone())
             .await
             .map(|_| ())
             .map_err(Error::from);
@@ -883,7 +937,7 @@ impl Locked {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Lifecycle {
+pub(super) enum Lifecycle {
     Begin,
     Commit,
     Rollback,
@@ -1059,10 +1113,11 @@ async fn fk_enabled(conn: &mut DriverConn, driver: Driver) -> Result<bool> {
     let sql = match driver {
         Driver::Sqlite => "PRAGMA foreign_keys",
         Driver::MySql | Driver::MariaDb => "SELECT CAST(@@foreign_key_checks AS SIGNED)",
+        Driver::SurrealDb => return Ok(false),
         Driver::Postgres => return Ok(false),
     };
     let row = conn
-        .query_one(sql, &[], 6, false, false)
+        .query_one(sql, &Default::default(), 6, false, false)
         .await?
         .ok_or_else(|| crate::error::fail("failed to read foreign key setting"))?;
     let row = super::Row(row);
@@ -1076,6 +1131,7 @@ async fn fk_set(conn: &mut DriverConn, driver: Driver, enabled: bool) -> Result<
         (Driver::Sqlite, false) => "PRAGMA foreign_keys = OFF",
         (Driver::MySql | Driver::MariaDb, true) => "SET foreign_key_checks = 1",
         (Driver::MySql | Driver::MariaDb, false) => "SET foreign_key_checks = 0",
+        (Driver::SurrealDb, _) => return Err(crate::error::fail("SurrealDB cannot suspend record reference checks")),
         (Driver::Postgres, _) => return Ok(()),
     };
     conn.execute_simple(sql).await?;
