@@ -718,27 +718,33 @@ impl Request {
     /// The content types that the `Accept` header lists, lowercased and sorted by quality value
     /// with the most preferred first. Types that the header rules out with `q=0` are left out.
     pub fn acceptable_types(&self) -> Vec<String> {
-        let mut types: Vec<(String, f32)> = self
+        self.weighted(&header::ACCEPT)
+    }
+
+    /// The values of a header like `Accept`, lowercased and sorted by quality value, without the
+    /// values that `q=0` rules out.
+    fn weighted(&self, name: &header::HeaderName) -> Vec<String> {
+        let mut values: Vec<(String, f32)> = self
             .parts
             .headers
-            .get_all(header::ACCEPT)
+            .get_all(name)
             .iter()
             .filter_map(|value| value.to_str().ok())
             .flat_map(|value| value.split(','))
             .filter_map(|item| {
                 let mut parts = item.split(';');
-                let kind = parts.next()?.trim().to_ascii_lowercase();
+                let value = parts.next()?.trim().to_ascii_lowercase();
                 let quality = parts
                     .filter_map(|parameter| parameter.trim().split_once('='))
                     .filter(|(name, _)| name.eq_ignore_ascii_case("q"))
                     .find_map(|(_, quality)| quality.trim().parse::<f32>().ok())
                     .unwrap_or(1.0);
-                (!kind.is_empty() && quality > 0.0).then_some((kind, quality))
+                (!value.is_empty() && quality > 0.0).then_some((value, quality))
             })
             .collect();
 
-        types.sort_by(|a, b| b.1.total_cmp(&a.1));
-        types.into_iter().map(|(kind, _)| kind).collect()
+        values.sort_by(|a, b| b.1.total_cmp(&a.1));
+        values.into_iter().map(|(value, _)| value).collect()
     }
 
     /// Whether the client accepts any of the given content types. Each type may be a full type,
@@ -786,6 +792,36 @@ impl Request {
                 })
                 .copied()
         })
+    }
+
+    /// The language that the `Accept-Language` header prefers among the application's languages:
+    /// `APP_LOCALE` and the languages with a translation file in `lang`. Pass it to
+    /// [`lang::set_locale`](crate::lang::set_locale) to answer each visitor in their language:
+    ///
+    /// ```no_run
+    /// use laravel::http::{Next, Request, Response, middleware};
+    /// use laravel::lang;
+    ///
+    /// #[middleware]
+    /// pub async fn localize(request: Request, next: Next) -> Response {
+    ///     lang::set_locale(request.preferred_locale());
+    ///
+    ///     next.run(request).await
+    /// }
+    /// ```
+    ///
+    /// A header language with a region, such as `es-MX`, matches the application's `es`, and
+    /// `pt` matches the application's `pt_BR`. Returns `APP_LOCALE` when the header prefers none
+    /// of the application's languages, or when the request has no `Accept-Language` header.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside the application.
+    #[must_use]
+    pub fn preferred_locale(&self) -> String {
+        let context = crate::context::Context::expect("Request::preferred_locale");
+
+        crate::lang::negotiate(&context, &self.weighted(&header::ACCEPT_LANGUAGE))
     }
 
     pub(crate) fn shared_config(&self) -> Arc<Config> {

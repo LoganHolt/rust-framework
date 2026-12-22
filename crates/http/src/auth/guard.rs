@@ -24,6 +24,7 @@ use crate::event::emit;
 use crate::hash::{self, MAX_PASSWORD_BYTES, Password, PasswordHash};
 use crate::http::Request;
 use crate::http::request::{client_ip, ip_network};
+use crate::lang;
 use crate::rate_limit::{self, Limit, TooManyAttemptsInternals as _};
 use crate::session::{Session, SessionInternals as _};
 use crate::str::{Str as _, try_random};
@@ -1132,8 +1133,12 @@ impl<U: Authenticatable> PendingAttempt<'_, U> {
                 .await;
 
                 let seconds = error.retry_after_seconds();
-                let unit = if seconds == 1 { "second" } else { "seconds" };
-                let message = format!("Too many login attempts. Please try again in {seconds} {unit}.");
+                let message = lang::choice!(
+                    seconds,
+                    "Too many login attempts. Please try again in :seconds second.",
+                    "Too many login attempts. Please try again in :seconds seconds.",
+                    seconds = seconds,
+                );
 
                 return Err(InvalidInput::new().with(U::LOGIN_FIELD, message).into());
             }
@@ -1158,7 +1163,7 @@ impl<U: Authenticatable> PendingAttempt<'_, U> {
                 })
                 .await;
 
-                return Err(InvalidInput::new().with(U::LOGIN_FIELD, FAILED).into());
+                return Err(InvalidInput::new().with(U::LOGIN_FIELD, lang::get!(FAILED)).into());
             }
         };
 

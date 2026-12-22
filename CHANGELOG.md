@@ -1,10 +1,22 @@
 # Laravel Rust Changelog
 
-## [Unreleased](https://github.com/laravel/rust-framework/compare/v0.4.0...0.x)
+## [Unreleased](https://github.com/laravel/rust-framework/compare/v0.5.0...0.x)
+
+## [v0.5.0](https://github.com/laravel/rust-framework/compare/v0.4.0...v0.5.0) - 2026-12-22
+
+### AI SDK
+
+Enable the `ai` feature to [build with AI models](docs/ai.md) from providers such as Laravel Cloud, Anthropic, OpenAI, and Gemini. You can define agents with tools and structured output, stream responses to the browser, generate images and audio, transcribe recordings, create embeddings, and classify content. [#909](https://github.com/laravel/rust-framework/pull/909)
+
+Vector queries such as `similar_to` also accept plain text when the feature is enabled, and Laravel [generates the embedding](docs/ai.md#querying-embeddings) for you.
+
+### Localization
+
+Laravel can now [show your application in other languages](docs/localization.md). Write translations in JSON files such as `lang/es.json`, and retrieve them with `lang::get!` and `lang::choice!`. You can also translate validation messages and Laravel's other text, and send mail and notifications in each recipient's language. Set the default and fallback languages with `APP_LOCALE` and `APP_FALLBACK_LOCALE`. [#309](https://github.com/laravel/rust-framework/pull/309)
 
 ### Unique job dispatch results
 
-Awaiting `queue::dispatch`, `queue::bulk`, or `queue::chain` now returns `Option<JobId>`, `Vec<Option<JobId>>`, and `Option<ChainDispatched>`, yielding `None` when a unique job is skipped because another dispatch already holds its lock.
+Awaiting `queue::dispatch`, `queue::bulk`, or `queue::chain` now returns `Option<JobId>`, `Vec<Option<JobId>>`, and `Option<ChainDispatched>`, yielding `None` when a unique job is skipped because another dispatch already holds its lock. The [upgrade guide](docs/upgrade.md#v0-5-0) shows what to change.
 
 ### IPv6 rate limits
 

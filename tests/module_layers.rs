@@ -51,6 +51,7 @@ const LAYERS: &[(&str, &[&[&str]])] = &[
                 "lottery",
                 "time",
             ],
+            &["lang"],
             &["task"],
             &["event"],
         ],

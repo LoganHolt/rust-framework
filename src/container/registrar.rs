@@ -82,6 +82,7 @@ pub struct Registrar {
     #[cfg(feature = "reverb")]
     pub(crate) reverb: crate::reverb::ReverbConfig,
     pub(crate) views: ViewConfig,
+    pub(crate) translations: Vec<crate::embed::Embedded>,
     pub(crate) logging: LogLayers,
     pub(crate) errors: Errors,
     pub(crate) head: HeadConfig,
@@ -105,6 +106,7 @@ impl Registrar {
     pub(crate) fn new(config: Arc<Config>) -> Self {
         Self {
             views: ViewConfig::new(&config),
+            translations: Vec::new(),
             services: Bindings::new(config),
             events: Dispatcher::default(),
             sessions: Drivers::default(),
@@ -409,6 +411,14 @@ impl Registrar {
     /// These register before the application's view callbacks.
     pub const fn views(&mut self) -> &mut ViewConfig {
         &mut self.views
+    }
+
+    /// Adds a package's translations: the JSON files, such as `es.json`, of a directory embedded
+    /// with [`embed!`](crate::embed!), as in `app.translations(laravel::embed!("lang"))`. The
+    /// application's own files in `lang` replace a package's translation of the same text.
+    pub fn translations(&mut self, translations: crate::embed::Embedded) -> &mut Self {
+        self.translations.push(translations);
+        self
     }
 
     /// Returns the log layers, to register `tracing` layers. These register before the
